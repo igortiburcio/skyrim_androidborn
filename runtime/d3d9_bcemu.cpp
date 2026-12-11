@@ -13,6 +13,7 @@
 #include <tuple>
 
 void tex_watch_create(void *tex, uint32_t w, uint32_t h, uint32_t fmt, uint32_t pool, uint32_t levels);
+void tex_watch_forget(void *tex);
 void tex_watch_unlock(void *tex, uint32_t sub, uint8_t *data, size_t size);
 
 namespace {
@@ -111,7 +112,13 @@ void B_IDirect3DDevice9_CreateTexture(CPU *c) {
     HRESULT hr = d->CreateTexture(ARG(1), ARG(2), ARG(3), ARG(4), emu ? D3DFMT_A8R8G8B8 : fmt,
                                   (D3DPOOL)ARG(6), &t, nullptr);
     tex_census("CreateTexture", ARG(1), ARG(2), ARG(3), ARG(4), fmt, ARG(6), hr);
-    if (SUCCEEDED(hr)) tex_watch_create(t, ARG(1), ARG(2), fmt, ARG(6), ARG(3));
+    if (SUCCEEDED(hr)) {
+        /* The address may have belonged to a texture the device outlived, and
+         * a stale format or a stale level copy would leak or be believed. */
+        bc_forget(t);
+        tex_watch_forget(t);
+        tex_watch_create(t, ARG(1), ARG(2), fmt, ARG(6), ARG(3));
+    }
     if (SUCCEEDED(hr) && emu) {
         std::lock_guard<std::mutex> l(g_bc_lock);
         g_tex[t] = BcTex{fmt};
@@ -128,6 +135,7 @@ void B_IDirect3DDevice9_CreateCubeTexture(CPU *c) {
     HRESULT hr = d->CreateCubeTexture(ARG(1), ARG(2), ARG(3), emu ? D3DFMT_A8R8G8B8 : fmt,
                                       (D3DPOOL)ARG(5), &t, nullptr);
     tex_census("CreateCubeTexture", ARG(1), ARG(1), ARG(2), ARG(3), fmt, ARG(5), hr);
+    if (SUCCEEDED(hr)) bc_forget(t);  // stale level copies at a reused address
     if (SUCCEEDED(hr) && emu) {
         std::lock_guard<std::mutex> l(g_bc_lock);
         g_tex[t] = BcTex{fmt};

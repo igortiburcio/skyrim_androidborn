@@ -473,10 +473,15 @@ int main(int argc, char **argv) {
             }
         }
         if (base[0]) {
-            char logp[1100];
+            char logp[1100], prevp[1100];
             mkdir(base, 0777);
             mkdir(g_save_dir, 0777);
             snprintf(logp, sizeof logp, "%s/log.txt", base);
+            /* Keep the run that just died: a fatal error writes its reason to
+             * the log, and the log used to be replaced before anyone could
+             * read it. log.prev.txt is what Export logs picks up. */
+            snprintf(prevp, sizeof prevp, "%s/log.prev.txt", base);
+            rename(logp, prevp);
             if (freopen(logp, "w", stderr)) setvbuf(stderr, NULL, _IOLBF, 0);
             if (!env) g_log_level = 1;
         }

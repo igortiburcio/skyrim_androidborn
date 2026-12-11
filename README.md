@@ -8,7 +8,7 @@ Tested on a **Retroid Pocket G2** (Adreno A22, Android 15). Also tested on a
 **Xiaomi 15T** (Mali-G720, Android 15) with the PanVK driver. Mali and
 Immortalis devices need that driver; see the first section.
 
-Current version: **1.1.7** — see [CHANGELOG.md](CHANGELOG.md).
+Current version: **1.1.8** — see [CHANGELOG.md](CHANGELOG.md).
 
 ## Mali and Immortalis GPUs: install the PanVK driver first
 
@@ -81,7 +81,8 @@ and the PC executable/DLLs are skipped.
 
 Everything the port writes goes into a `port` folder inside the game folder.
 Saves live under `port/save/Documents/My Games/Skyrim`; the log is
-`port/log.txt`. Uninstalling the app does not delete them.
+`port/log.txt` and the run before it is kept as `port/log.prev.txt`.
+Uninstalling the app does not delete them.
 
 ### Removing a copy
 
@@ -139,7 +140,8 @@ version installs over the old one and your saves stay where they are.
 
 If the game does not start, check that the `Data` folder (with
 `Data/Skyrim.esm`) is in the folder you selected. `port/log.txt` is rewritten
-on every launch; attach it when reporting a problem.
+on every launch and the previous run stays in `port/log.prev.txt`; attach both
+when reporting a problem.
 
 ### Downloads stop when the screen turns off
 
@@ -213,6 +215,7 @@ Optional switches: create an empty file with one of these names in
 | `nofacefix.txt` | Turns the face-tint repair off again. |
 | `facerebuild.txt` | Written by **Repair character face**: asks the game for the race menu once, on the next save load, so a dark head is rebuilt. Removed after it is used; `nofacerebuild.txt` turns it off. |
 | `facetrace.txt` | Logs every face tint the game builds and writes a DDS dump to `port/save/texdump` (also written by **Repair character face**). |
+| `comlimit.txt` | Diagnostics: a number such as `2048` caps how many video objects may be alive at once. The log and `comdump.txt` name the kinds that fill the table. |
 
 ### Building from source
 

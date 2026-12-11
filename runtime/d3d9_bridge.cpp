@@ -10,35 +10,17 @@
 void shadow_flush(void *obj);
 void shadow_forget(void *obj);
 #include "d3d9_bridge.h"
-void bc_forget(void *obj);
-void tex_watch_forget(void *tex);
 void tex_watch_unlock(void *tex, uint32_t sub, uint8_t *data, size_t size);
 bool tex_watch_active(void);
 bool bc_lock(void *tex, uint32_t sub, uint32_t w, uint32_t h, const RECT *r, DWORD flags, uint32_t out,
              const std::function<HRESULT(D3DLOCKED_RECT *, const RECT *)> &lock, HRESULT *hr);
 bool bc_unlock(void *tex, uint32_t sub);
 bool bc_surface_target(void *surf, void **tex, uint32_t *sub);
-#include <atomic>
 #include <mutex>
-#include <unordered_map>
 #include <vector>
 #include <map>
 
 // ---------------------------------------------------------------- registry
-namespace {
-struct IfaceInfo { const char *name = nullptr; uint32_t vtbl = 0; };
-IfaceInfo g_ifaces[64];
-std::recursive_mutex g_lock;
-std::unordered_map<void *, uint32_t> g_host_to_guest;
-/* The host pointer for a guest COM object is read on every D3D9 call. A
- * fixed atomic table makes that lookup lock-free; only creation/destruction
- * (which need the free list) take the mutex. */
-constexpr uint32_t kMaxObjects = 1u << 16;
-std::atomic<void *> g_objs[kMaxObjects] = {};
-uint32_t g_next_obj = 1;
-std::vector<uint32_t> g_free_ids;
-}
-
 void com_register_iface(int iface, const char *name, const ShimFn *fns, int n) {
     uint32_t vt = gmalloc(4 * n);
     for (int i = 0; i < n; i++) {
@@ -46,65 +28,17 @@ void com_register_iface(int iface, const char *name, const ShimFn *fns, int n) {
         snprintf(buf, sizeof buf, "%s#%d", name, i);
         M32(vt + 4 * i) = rt_thunk(fns[i], strdup(buf));
     }
-    g_ifaces[iface].name = name;
-    g_ifaces[iface].vtbl = vt;
+    com_reg_register(iface, name, vt);
 }
 
-void *com_host(uint32_t g) {
-    if (!g) return nullptr;
-    uint32_t id = M32(g + 4);
-    if (id >= kMaxObjects) rt_fatal("bad guest COM object %08x", g);
-    void *h = g_objs[id].load(std::memory_order_acquire);
-    if (!h) rt_fatal("bad guest COM object %08x", g);
-    return h;
-}
+void *com_host(uint32_t g) { return com_reg_host(g); }
 
-uint32_t com_wrap(void *host, int iface) {
-    if (!host) return 0;
-    std::lock_guard<std::recursive_mutex> l(g_lock);
-    auto it = g_host_to_guest.find(host);
-    // A texture level's surface shares its container's refcount, so its
-    // wrapper is never forgotten; when the host address is reused by an
-    // object of another type, the stale mapping must not be returned.
-    if (it != g_host_to_guest.end()) {
-        if ((int)M32(it->second + 8) == iface) return it->second;
-        g_objs[M32(it->second + 4)].store(nullptr, std::memory_order_release);
-        g_free_ids.push_back(M32(it->second + 4));
-        M32(it->second) = 0xDEAD0000u;
-        g_host_to_guest.erase(it);
-    }
-    uint32_t id;
-    if (!g_free_ids.empty()) { id = g_free_ids.back(); g_free_ids.pop_back(); }
-    else {
-        id = g_next_obj++;
-        if (id >= kMaxObjects) rt_fatal("out of COM objects");
-    }
-    g_objs[id].store(host, std::memory_order_release);
-    uint32_t g = gmalloc(16);
-    M32(g) = g_ifaces[iface].vtbl;
-    M32(g + 4) = id;
-    M32(g + 8) = (uint32_t)iface;
-    M32(g + 12) = 0;
-    g_host_to_guest[host] = g;
-    return g;
-}
-
-static void com_forget(uint32_t g) {
-    std::lock_guard<std::recursive_mutex> l(g_lock);
-    uint32_t id = M32(g + 4);
-    void *h = g_objs[id];
-    shadow_forget(h);
-    bc_forget(h);
-    tex_watch_forget(h);
-    g_host_to_guest.erase(h);
-    g_objs[id].store(nullptr, std::memory_order_release);
-    g_free_ids.push_back(id);
-    M32(g) = 0xDEAD0000u;
-    gfree(g);
-}
+uint32_t com_wrap(void *host, int iface) { return com_reg_wrap(host, iface); }
 
 void com_AddRef(CPU *c) {
-    auto *u = (IUnknown *)com_host(ARG(0));
+    uint32_t g = ARG(0);
+    auto *u = (IUnknown *)com_host(g);
+    com_reg_addref(g);
     RET(u->AddRef(), 1);
 }
 
@@ -112,7 +46,10 @@ void com_Release(CPU *c) {
     uint32_t g = ARG(0);
     auto *u = (IUnknown *)com_host(g);
     ULONG r = u->Release();
-    if (r == 0) com_forget(g);
+    /* The guest's own reference count decides when the slot goes back to the
+     * table; the host may outlive it (its state keeps references to bound
+     * buffers and targets). Only a host that reached zero drops its caches. */
+    com_reg_release(g, r == 0);
     RET(r, 1);
 }
 
@@ -126,7 +63,7 @@ void com_QueryInterface(CPU *c) {
     if (SUCCEEDED(hr) && out) {
         int iface = d3d9_iface_from_iid(iid);
         if (iface < 0) iface = (int)M32(ARG(0) + 8); // IUnknown: same object
-        M32(ARG(2)) = d3d9_wrap(out, iface);
+        if (ARG(2)) M32(ARG(2)) = d3d9_wrap(out, iface);
     }
     RET(hr, 3);
 }

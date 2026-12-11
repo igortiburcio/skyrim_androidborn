@@ -45,7 +45,11 @@ public final class LogExporter {
 
         try (ZipOutputStream zip = new ZipOutputStream(new FileOutputStream(out))) {
             add(zip, new File(port, "log.txt"), "log.txt");
+            /* The run before this one: a crash writes its last line there
+             * because log.txt is replaced on every launch. */
+            add(zip, new File(port, "log.prev.txt"), "log.prev.txt");
             add(zip, new File(port, "last_exit.txt"), "last_exit.txt");
+            add(zip, new File(new File(port, "save"), "comdump.txt"), "comdump.txt");
             add(zip, new File(port, "dxvk.conf"), "dxvk.conf");
             File plugins = pluginsFile(folder);
             if (plugins != null) add(zip, plugins, "Plugins.txt");

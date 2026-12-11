@@ -11,6 +11,24 @@ Skyrim Androidborn is a fork of
 [ttom795/Skyrim_Android](https://github.com/ttom795/Skyrim_Android), developed
 independently.
 
+## 1.1.8 — 2026-12-11
+
+A long session no longer ends with "out of COM objects".
+
+### Fixes
+- [Video objects are recycled when the game lets go of them — hours of play with many texture mods no longer stop at "out of COM objects"] Buffers and targets the GPU still holds no longer keep an object slot busy after the game released it.
+- [The log records how many video objects are alive, by kind — a report shows which one grows] It writes a line when the count crosses a threshold and leaves `port/save/comdump.txt` behind if it ever runs out.
+- [The run before the last one is kept as `port/log.prev.txt` — the last error survives a restart] Export logs packs it together with `comdump.txt`, so the reason is in the zip even after the app was opened again.
+
+### Notes
+Reported on a Retroid Pocket 5 (Snapdragon 865, Adreno 650): the game ran well
+and then stopped with `out of COM objects` about every 90 minutes, with 4.4 GB
+of RAM still free. The bridge gave a slot to every object it handed to the game
+and only took it back when the GPU-side object disappeared, but the device keeps
+its own reference to buffers and targets that are still bound, so those slots
+were never returned. The wrapper now lives exactly as long as the game's own
+reference, and the table is four times larger as a safety net.
+
 ## 1.1.7 — 2026-11-17
 
 The race-menu rebuild is one shot, and the log says which save a load opened.
