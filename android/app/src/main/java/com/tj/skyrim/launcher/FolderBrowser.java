@@ -91,6 +91,12 @@ public final class FolderBrowser {
             list.removeAllViews();
             pathView.setText(current.getAbsolutePath());
 
+            // Up a level stays at the top whatever folder is open.
+            File parent = current.getParentFile();
+            if (parent != null && parent.isDirectory()) {
+                row("Up a level   " + parent.getAbsolutePath(), () -> navigate(parent));
+            }
+
             // Fixed shortcuts: Android's picker refuses these roots, and the
             // /storage listing is not always reachable through parents.
             File internal = new File("/storage/emulated/0");
@@ -100,11 +106,6 @@ public final class FolderBrowser {
             File volume = volumeRoot(current);
             if (volume != null) {
                 row("SD card   " + volume.getAbsolutePath(), () -> navigate(volume));
-            }
-
-            File parent = current.getParentFile();
-            if (parent != null && parent.isDirectory()) {
-                row("..  " + parent.getName(), () -> navigate(parent));
             }
 
             File[] children = current.listFiles();

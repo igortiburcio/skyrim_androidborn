@@ -723,12 +723,27 @@ static int g_nbsa;
 static pthread_mutex_t g_bsa_lock = PTHREAD_MUTEX_INITIALIZER;
 static int bsa_open(const char *host, int *first) {
     *first = 0;
+    char use[1200];
+    const char *path = host;
+    /* A converted Special Edition archive from the launcher's cache replaces
+     * the original when it is at least as new. */
+    const char *base = strrchr(host, '/');
+    base = base ? base + 1 : host;
+    snprintf(use, sizeof use, "%s/port/bsa_converted/%s", g_game_dir, base);
+    struct stat src_st, cv_st;
+    if (stat(use, &cv_st) == 0 && stat(host, &src_st) == 0 &&
+        cv_st.st_mtime >= src_st.st_mtime) {
+        path = use;
+    }
     pthread_mutex_lock(&g_bsa_lock);
     for (int i = 0; i < g_nbsa; i++)
-        if (!strcmp(g_bsa_fd[i].path, host)) { int fd = g_bsa_fd[i].fd; pthread_mutex_unlock(&g_bsa_lock); return fd; }
-    int fd = open(host, O_RDONLY);
+        if (!strcmp(g_bsa_fd[i].path, path)) { int fd = g_bsa_fd[i].fd; pthread_mutex_unlock(&g_bsa_lock); return fd; }
+    int fd = open(path, O_RDONLY);
+    if (fd >= 0 && path != host && *first == 0 && g_nbsa < 32) {
+        LOG("bsa: using converted archive %s", path);
+    }
     if (fd >= 0 && g_nbsa < 32) {
-        snprintf(g_bsa_fd[g_nbsa].path, sizeof g_bsa_fd[g_nbsa].path, "%s", host);
+        snprintf(g_bsa_fd[g_nbsa].path, sizeof g_bsa_fd[g_nbsa].path, "%s", path);
         g_bsa_fd[g_nbsa++].fd = fd;
         *first = 1;
     } else if (fd >= 0) *first = -1;  /* cache full: an ordinary handle */

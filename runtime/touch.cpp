@@ -1,9 +1,10 @@
 // On-screen touch controls: a virtual Xbox pad (left stick, camera area,
-// A/B/X/Y, LT/RT, shoulders, Start/Back) that feeds the game's XInput input,
-// drawn over each frame with D3D9 just before Present. Every button is
-// labelled. The camera is either a fixed-base analog stick (the old behaviour)
-// or a drag-anywhere surface, chosen in the launcher's "Camera control" row
-// and stored as touch.cfg's third field.
+// A/B/X/Y, LT/RT, shoulders, Start/Back, Sneak/L3 and Toggle POV/R3) that
+// feeds the game's XInput input, drawn over each frame with D3D9 just before
+// Present. Every button is labelled. The camera is either a fixed-base analog
+// stick (the old behaviour) or a drag-anywhere surface, chosen in the
+// launcher's "Camera control" row and stored as touch.cfg's third field; in
+// drag mode a finger on a button can also drag the camera.
 //
 // Available on Android; on desktop enable with LB_TOUCH=1 (mouse clicks
 // then act as touches for testing). Where available, the PC-only "Vertical
@@ -11,6 +12,7 @@
 // or hides the overlay (vsync itself is then always on, see d3d9_bridge.cpp).
 #include "d3d9_bridge.h"
 #include "touch_math.h"
+#include "gles_overlay.h"
 #include <SDL2/SDL.h>
 #include <sys/stat.h>
 #include <dirent.h>
@@ -18,26 +20,52 @@
 #include <strings.h>
 #include <cmath>
 #include <string>
+#include <vector>
+#include <map>
+extern "C" {
+#include <libavcodec/avcodec.h>
+}
 
 extern "C" void input_set_virtual(uint16_t buttons, int16_t lx, int16_t ly, int16_t rx, int16_t ry,
                                   uint8_t lt, uint8_t rt);
+extern "C" void platform_hotkey(int index, int down);
+extern "C" int hud_screen_activate_visible(void);
+extern "C" int hud_screen_shout_visible(void);
 
 namespace {
 // The layout table and the stick/camera math live in touch_math.h so the host
 // tests can exercise them without SDL or D3D.
 using touch::Button;
-const Button *const k_buttons = touch::kButtons;
 const int NB = touch::kButtonCount;
+Button g_btn[NB];
+const Button k_hot_defaults[8] = {
+    {"H1", 0, 0.5f, 0.02f, -0.266f, 0.0f, 0.035f, 0xFF8A8A8A, 0, "1", 0xF0FFFFFF},
+    {"H2", 0, 0.5f, 0.02f, -0.190f, 0.0f, 0.035f, 0xFF8A8A8A, 0, "2", 0xF0FFFFFF},
+    {"H3", 0, 0.5f, 0.02f, -0.114f, 0.0f, 0.035f, 0xFF8A8A8A, 0, "3", 0xF0FFFFFF},
+    {"H4", 0, 0.5f, 0.02f, -0.038f, 0.0f, 0.035f, 0xFF8A8A8A, 0, "4", 0xF0FFFFFF},
+    {"H5", 0, 0.5f, 0.02f,  0.038f, 0.0f, 0.035f, 0xFF8A8A8A, 0, "5", 0xF0FFFFFF},
+    {"H6", 0, 0.5f, 0.02f,  0.114f, 0.0f, 0.035f, 0xFF8A8A8A, 0, "6", 0xF0FFFFFF},
+    {"H7", 0, 0.5f, 0.02f,  0.190f, 0.0f, 0.035f, 0xFF8A8A8A, 0, "7", 0xF0FFFFFF},
+    {"H8", 0, 0.5f, 0.02f,  0.266f, 0.0f, 0.035f, 0xFF8A8A8A, 0, "8", 0xF0FFFFFF},
+};
+Button g_hotkeys[8];
+bool g_layout_ready, g_hot_on;
+uint8_t g_hot_active[8];
 const float STICK_X = touch::kStickX, STICK_Y = touch::kStickY, STICK_R = touch::kStickR;
 const float LOOK_R = touch::kLookR;
 const float LOOK_X = touch::kLookX, LOOK_Y = touch::kLookY;
 const float LOOK_GAIN = touch::kLookGain;
+const float BUTTON_DRAG_START = 0.012f;  // height units before a held button also turns the camera
 // Keyboard button, top-left: shows or hides the phone's keyboard. It stays
 // on screen when the touch controls are switched off.
 const Button k_kbd = {"Keyboard", 0, 0, 0, 0.08f, 0.07f, 0.045f, 0xFFE0E0E0, 0, nullptr, 0};
 
-enum { F_NONE, F_BUTTON, F_MOVE, F_LOOK, F_KBD };
-struct Finger { SDL_FingerID id; int role; int button; float x, y, last_x, last_y; bool used; };
+enum { F_NONE, F_BUTTON, F_MOVE, F_LOOK, F_KBD, F_HOTKEY };
+struct Finger {
+    SDL_FingerID id; int role; int button;
+    float x, y, last_x, last_y, down_x, down_y;
+    bool dragging; bool used;
+};
 Finger g_fingers[10];
 float g_stick_x, g_stick_y;      // left knob offset, -1..1
 float g_stick_rx, g_stick_ry;    // right output offset, -1..1
@@ -46,9 +74,76 @@ bool g_look_active;
 bool g_available, g_decided, g_seen, g_was_on;
 bool g_touch_on = true;       // the player's choice, kept in <save>/touch.cfg
 bool g_camera_drag = false;   // drag camera instead of the fixed-base stick
+bool g_touch_labels = true;   // draw the labels inside the touch buttons
+bool g_touch_colored = true;  // Xbox colours instead of white buttons
+int g_camera_sens = 1;        // 0 low, 1 normal, 2 high
+bool g_touch_contextual;      // hide A without an activation target and RB without a shout
 uint16_t g_buttons;
 uint8_t g_lt, g_rt;
 float g_aspect = 16.f / 9.f;  // width / height of the screen
+
+void button_pos_ui(const Button &b, float aspect, float *x, float *y) {
+    touch::button_pos(b, aspect, x, y);
+}
+
+bool button_visible(const Button &b);
+
+int hit_button_ui(float x, float y, float aspect) {
+    for (int i = 0; i < NB; i++) {
+        if (!button_visible(g_btn[i])) continue;
+        float bx, by;
+        button_pos_ui(g_btn[i], aspect, &bx, &by);
+        float dx = (x - bx) * aspect, dy = y - by, r = g_btn[i].r * 1.3f;
+        if (dx * dx + dy * dy < r * r) return i;
+    }
+    return -1;
+}
+
+int hit_hotkey(float x, float y, float aspect) {
+    if (!g_hot_on) return -1;
+    for (int i = 0; i < 8; i++) {
+        float bx, by;
+        touch::button_pos(g_hotkeys[i], aspect, &bx, &by);
+        float dx = (x - bx) * aspect, dy = y - by, r = g_hotkeys[i].r * 1.4f;
+        if (dx * dx + dy * dy < r * r) return i;
+    }
+    return -1;
+}
+
+bool button_visible(const Button &b) {
+    if (!g_touch_contextual) return true;
+    if (!strcmp(b.name, "A")) return hud_screen_activate_visible() != 0;
+    if (!strcmp(b.name, "RB")) return hud_screen_shout_visible() != 0;
+    return true;
+}
+
+void load_layout(void) {
+    if (g_layout_ready) return;
+    g_layout_ready = true;
+    for (int i = 0; i < NB; i++) g_btn[i] = touch::kButtons[i];
+    for (int i = 0; i < 8; i++) g_hotkeys[i] = k_hot_defaults[i];
+    char path[1100];
+    snprintf(path, sizeof path, "%s/touch_layout.cfg", g_save_dir);
+    FILE *f = fopen(path, "r");
+    if (!f) return;
+    char line[256];
+    int changes = 0;
+    while (fgets(line, sizeof line, f)) {
+        char name[32];
+        float ax, ay, dx, dy, r;
+        if (sscanf(line, "%31s %f %f %f %f %f", name, &ax, &ay, &dx, &dy, &r) != 6) continue;
+        if (r < 0.015f) r = 0.015f;
+        if (r > 0.20f) r = 0.20f;
+        Button *dst = nullptr;
+        for (int i = 0; i < NB; i++) if (!strcmp(g_btn[i].name, name)) dst = &g_btn[i];
+        for (int i = 0; i < 8; i++) if (!strcmp(g_hotkeys[i].name, name)) dst = &g_hotkeys[i];
+        if (!dst) continue;
+        dst->ax = ax; dst->ay = ay; dst->dx = dx; dst->dy = dy; dst->r = r;
+        changes++;
+    }
+    fclose(f);
+    if (changes) LOG("touch: loaded %d layout controls from %s", changes, path);
+}
 
 // The game's VSync option byte, which the menu toggles and the settings save.
 const uint32_t G_VSYNC_OPTION = 0x9D0F3C;
@@ -87,6 +182,12 @@ bool enabled() {
         g_look_active = false;
         g_buttons = 0;
         g_lt = g_rt = 0;
+        for (int i = 0; i < 8; i++) {
+            if (g_hot_active[i]) {
+                g_hot_active[i] = 0;
+                platform_hotkey(i, 0);
+            }
+        }
         input_set_virtual(0, 0, 0, 0, 0, 0, 0);
     }
     g_was_on = on;
@@ -100,10 +201,26 @@ void push_input() {
                       (int16_t)(g_stick_rx * 32767), (int16_t)(g_stick_ry * 32767), g_lt, g_rt);
 }
 
+// Drag travel since the last event, in normalised screen coordinates; up is
+// +1 (the game's forward).
+void add_look_travel(float dx, float dy) {
+    static const float kSens[] = {0.7f, 1.0f, 1.4f};
+    int si = g_camera_sens < 0 ? 0 : g_camera_sens > 2 ? 2 : g_camera_sens;
+    float gain = LOOK_GAIN * kSens[si];
+    g_pending_x += dx * g_aspect * gain;
+    g_pending_y += -dy * gain;
+    // keep a flick from spinning the camera for long after the finger lifts
+    if (g_pending_x > 8) g_pending_x = 8;
+    if (g_pending_x < -8) g_pending_x = -8;
+    if (g_pending_y > 8) g_pending_y = 8;
+    if (g_pending_y < -8) g_pending_y = -8;
+}
+
 void update() {
     uint16_t b = 0;
     float sx = 0, sy = 0, rx = 0, ry = 0;
     uint8_t lt = 0, rt = 0;
+    uint8_t hot[8] = {0};
     bool look_used = false;
     g_look_active = false;
     for (auto &f : g_fingers) {
@@ -117,16 +234,26 @@ void update() {
             g_look_active = true;
             touch::look_stick(f.x, f.y, g_aspect, &rx, &ry);
         } else if (f.role == F_BUTTON) {
-            // a finger may slide between buttons
-            int h = touch::hit_button(f.x, f.y, g_aspect);
-            if (h >= 0) f.button = h;
-            if (f.button >= 0) {
-                const Button &btn = k_buttons[f.button];
+            // Slide between buttons; leaving every button releases the press,
+            // even when the same finger is also dragging the camera.
+            f.button = hit_button_ui(f.x, f.y, g_aspect);
+            if (f.button >= 0 && button_visible(g_btn[f.button])) {
+                const Button &btn = g_btn[f.button];
                 if (btn.trig == 1) lt = 255;
                 else if (btn.trig == 2) rt = 255;
                 else b |= btn.bit;
             }
+        } else if (f.role == F_HOTKEY) {
+            int hk = hit_hotkey(f.x, f.y, g_aspect);
+            if (hk >= 0) hot[hk] = 1;
         }
+    }
+    if (g_hot_on) {
+        for (int i = 0; i < 8; i++)
+            if (hot[i] != g_hot_active[i]) {
+                g_hot_active[i] = hot[i];
+                platform_hotkey(i, hot[i]);
+            }
     }
     g_buttons = b;
     g_stick_x = sx;
@@ -208,17 +335,22 @@ extern "C" void touch_handle_event(const SDL_Event *e) {
         f->used = true;
         f->id = id;
         f->button = -1;
-        f->x = f->last_x = x;
-        f->y = f->last_y = y;
+        f->x = f->last_x = f->down_x = x;
+        f->y = f->last_y = f->down_y = y;
+        f->dragging = false;
         if (kbd) {
             f->role = F_KBD;
             platform_text_input(1);
             return;
         }
-        int h = touch::hit_button(x, y, g_aspect);
+        int h = hit_button_ui(x, y, g_aspect);
+        int hk = h < 0 ? hit_hotkey(x, y, g_aspect) : -1;
         if (h >= 0) {
             f->role = F_BUTTON;
             f->button = h;
+        } else if (hk >= 0) {
+            f->role = F_HOTKEY;
+            f->button = hk;
         } else if (g_camera_drag) {
             // movement only from the visible stick; the rest drags the camera
             float cx, cy;
@@ -231,15 +363,16 @@ extern "C" void touch_handle_event(const SDL_Event *e) {
         }
     }
     if (!f) return;
-    if (f->role == F_LOOK && g_camera_drag && !down && !up) {
-        // travel since the last event; up is +1 (the game's forward)
-        g_pending_x += (x - f->last_x) * g_aspect * LOOK_GAIN;
-        g_pending_y += -(y - f->last_y) * LOOK_GAIN;
-        // keep a flick from spinning the camera for long after the finger lifts
-        if (g_pending_x > 8) g_pending_x = 8;
-        if (g_pending_x < -8) g_pending_x = -8;
-        if (g_pending_y > 8) g_pending_y = 8;
-        if (g_pending_y < -8) g_pending_y = -8;
+    if (!down && !up && g_camera_drag) {
+        if (f->role == F_LOOK) {
+            add_look_travel(x - f->last_x, y - f->last_y);
+        } else if (f->role == F_BUTTON) {
+            if (!f->dragging) {
+                float dx = (x - f->down_x) * g_aspect, dy = y - f->down_y;
+                if (dx * dx + dy * dy >= BUTTON_DRAG_START * BUTTON_DRAG_START) f->dragging = true;
+            }
+            if (f->dragging) add_look_travel(x - f->last_x, y - f->last_y);
+        }
     }
     f->x = x;
     f->y = y;
@@ -253,8 +386,127 @@ extern "C" void touch_handle_event(const SDL_Event *e) {
 namespace {
 IDirect3DTexture9 *g_tex;      // soft-edged disc
 IDirect3DStateBlock9 *g_state;
+std::map<std::string, IDirect3DTexture9 *> g_icons;
+IDirect3DDevice9 *g_icon_dev;
+
+bool decode_png(const uint8_t *data, size_t len, std::vector<uint8_t> &rgba, int *w, int *h) {
+    const AVCodec *codec = avcodec_find_decoder(AV_CODEC_ID_PNG);
+    if (!codec) return false;
+    AVCodecContext *ctx = avcodec_alloc_context3(codec);
+    if (!ctx) return false;
+    if (avcodec_open2(ctx, codec, nullptr) < 0) { avcodec_free_context(&ctx); return false; }
+    AVPacket *pkt = av_packet_alloc();
+    AVFrame *fr = av_frame_alloc();
+    bool ok = false;
+    if (pkt && fr && av_new_packet(pkt, (int)len) == 0) {
+        memcpy(pkt->data, data, len);
+        if (avcodec_send_packet(ctx, pkt) == 0 && avcodec_receive_frame(ctx, fr) == 0 && fr->width > 0 && fr->height > 0) {
+            int W = fr->width, H = fr->height;
+            rgba.assign((size_t)W * H * 4, 0);
+            bool fit = false;
+            for (int y = 0; y < H && !fit; y++) {
+                const uint8_t *src = fr->data[0] + y * fr->linesize[0];
+                uint8_t *dst = rgba.data() + (size_t)y * W * 4;
+                switch (fr->format) {
+                case AV_PIX_FMT_RGBA:
+                    memcpy(dst, src, (size_t)W * 4); fit = true; break;
+                case AV_PIX_FMT_BGRA:
+                    for (int x = 0; x < W; x++) {
+                        dst[x * 4 + 0] = src[x * 4 + 2];
+                        dst[x * 4 + 1] = src[x * 4 + 1];
+                        dst[x * 4 + 2] = src[x * 4 + 0];
+                        dst[x * 4 + 3] = src[x * 4 + 3];
+                    }
+                    fit = true; break;
+                case AV_PIX_FMT_RGB24:
+                    for (int x = 0; x < W; x++) {
+                        dst[x * 4 + 0] = src[x * 3 + 0];
+                        dst[x * 4 + 1] = src[x * 3 + 1];
+                        dst[x * 4 + 2] = src[x * 3 + 2];
+                        dst[x * 4 + 3] = 255;
+                    }
+                    fit = true; break;
+                case AV_PIX_FMT_GRAY8:
+                    for (int x = 0; x < W; x++) {
+                        uint8_t g = src[x];
+                        dst[x * 4] = dst[x * 4 + 1] = dst[x * 4 + 2] = g;
+                        dst[x * 4 + 3] = 255;
+                    }
+                    fit = true; break;
+                default:
+                    fit = false;
+                }
+            }
+            if (fit) { *w = W; *h = H; ok = true; }
+        }
+    }
+    av_packet_free(&pkt);
+    av_frame_free(&fr);
+    avcodec_free_context(&ctx);
+    return ok;
+}
+
+IDirect3DTexture9 *load_icon(IDirect3DDevice9 *d, const std::string &name) {
+    if (g_icon_dev != d) {
+        for (auto &kv : g_icons) if (kv.second) kv.second->Release();
+        g_icons.clear();
+        g_icon_dev = d;
+    }
+    auto it = g_icons.find(name);
+    if (it != g_icons.end()) return it->second;
+    std::string path = std::string(g_game_dir) + "/port/icons/" + name + ".png";
+    FILE *f = fopen(path.c_str(), "rb");
+    IDirect3DTexture9 *tex = nullptr;
+    if (f) {
+        fseek(f, 0, SEEK_END);
+        long n = ftell(f);
+        fseek(f, 0, SEEK_SET);
+        if (n > 0 && n < (8 << 20)) {
+            std::vector<uint8_t> file((size_t)n);
+            if (fread(file.data(), 1, (size_t)n, f) == (size_t)n) {
+                std::vector<uint8_t> px;
+                int w = 0, h = 0;
+                if (decode_png(file.data(), file.size(), px, &w, &h) &&
+                    SUCCEEDED(d->CreateTexture((UINT)w, (UINT)h, 1, 0, D3DFMT_A8R8G8B8,
+                                              D3DPOOL_MANAGED, &tex, nullptr))) {
+                    D3DLOCKED_RECT lr;
+                    if (SUCCEEDED(tex->LockRect(0, &lr, nullptr, 0))) {
+                        for (int y = 0; y < h; y++) {
+                            uint32_t *row = (uint32_t *)((uint8_t *)lr.pBits + y * lr.Pitch);
+                            const uint8_t *src = px.data() + (size_t)y * w * 4;
+                            for (int x = 0; x < w; x++)
+                                row[x] = ((uint32_t)src[x * 4 + 3] << 24) |
+                                         ((uint32_t)src[x * 4 + 2] << 16) |
+                                         ((uint32_t)src[x * 4 + 1] << 8) |
+                                         src[x * 4 + 0];
+                        }
+                        gles_overlay_register_texture(tex, lr.pBits, (uint32_t)w,
+                                                      (uint32_t)h, (uint32_t)lr.Pitch);
+                        tex->UnlockRect(0);
+                        LOG("touch: loaded icon %s (%dx%d)", name.c_str(), w, h);
+                    } else {
+                        tex->Release();
+                        tex = nullptr;
+                    }
+                }
+            }
+        }
+        fclose(f);
+    }
+    g_icons[name] = tex;
+    return tex;
+}
 
 struct Vtx { float x, y, z, rhw; uint32_t color; float u, v; };
+
+void touch_set_tex(IDirect3DDevice9 *d, IDirect3DTexture9 *tex) {
+    d->SetTexture(0, tex);
+    gles_overlay_set_texture((void *)tex);
+}
+void touch_draw_up(IDirect3DDevice9 *d, UINT prims, const Vtx *v) {
+    d->DrawPrimitiveUP(D3DPT_TRIANGLELIST, prims, v, sizeof(Vtx));
+    gles_overlay_draw_xyzrhw(v, (uint32_t)prims * 3, sizeof(Vtx));
+}
 
 void make_texture(IDirect3DDevice9 *d) {
     const int N = 64;
@@ -272,14 +524,16 @@ void make_texture(IDirect3DDevice9 *d) {
             row[x] = (uint32_t)(a * 255) << 24 | 0xFFFFFF;
         }
     }
+    gles_overlay_register_texture(g_tex, lr.pBits, N, N, (uint32_t)lr.Pitch);
     g_tex->UnlockRect(0);
 }
 
 // Tiny 5x7 font for the button labels. Each glyph lives in an 8x8 cell of a
-// 80x8 atlas; cell 9 is solid white and draws the Start symbol.
-const int FONT_W = 80, FONT_H = 8;
-const char k_font_chars[] = "ABXYLRTCK";
-const uint8_t k_font_bits[9][7] = {
+// 128x8 atlas; the last cell is solid white and draws the Start symbol.
+const int FONT_W = 128, FONT_H = 8;
+const int GLYPH_COUNT = 15, SOLID_CELL = 15;
+const char k_font_chars[] = "ABXYLRTCKSNEPOV";
+const uint8_t k_font_bits[GLYPH_COUNT][7] = {
     {0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11},  // A
     {0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E},  // B
     {0x11, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x11},  // X
@@ -289,6 +543,12 @@ const uint8_t k_font_bits[9][7] = {
     {0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04},  // T
     {0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E},  // C
     {0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11},  // K
+    {0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E},  // S
+    {0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11},  // N
+    {0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F},  // E
+    {0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10},  // P
+    {0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E},  // O
+    {0x11, 0x11, 0x11, 0x11, 0x11, 0x0A, 0x04},  // V
 };
 IDirect3DTexture9 *g_font;
 
@@ -301,7 +561,7 @@ void make_font_texture(IDirect3DDevice9 *d) {
         uint32_t *row = (uint32_t *)((uint8_t *)lr.pBits + y * lr.Pitch);
         for (int x = 0; x < FONT_W; x++) row[x] = 0;
     }
-    for (int c = 0; c < 9; c++)
+    for (int c = 0; c < GLYPH_COUNT; c++)
         for (int y = 0; y < 7; y++) {
             uint32_t *row = (uint32_t *)((uint8_t *)lr.pBits + y * lr.Pitch);
             for (int x = 0; x < 5; x++)
@@ -309,20 +569,21 @@ void make_font_texture(IDirect3DDevice9 *d) {
         }
     for (int y = 0; y < FONT_H; y++) {  // solid cell
         uint32_t *row = (uint32_t *)((uint8_t *)lr.pBits + y * lr.Pitch);
-        for (int x = 72; x < FONT_W; x++) row[x] = 0xFFFFFFFF;
+        for (int x = SOLID_CELL * 8; x < FONT_W; x++) row[x] = 0xFFFFFFFF;
     }
+    gles_overlay_register_texture(g_font, lr.pBits, FONT_W, FONT_H, (uint32_t)lr.Pitch);
     g_font->UnlockRect(0);
 }
 
 int glyph_index(char c) {
-    for (int i = 0; i < 9; i++)
+    for (int i = 0; i < GLYPH_COUNT; i++)
         if (k_font_chars[i] == c) return i;
     return -1;
 }
 
-// A textured quad in pixels; cell 9 is the solid fill used for the symbols.
+// A textured quad in pixels; SOLID_CELL is the solid fill used for the symbols.
 void cell_quad(Vtx *v, int cell, float x0, float y0, float x1, float y1, uint32_t color) {
-    bool solid = cell == 9;
+    bool solid = cell == SOLID_CELL;
     // sample texel centres so the 5x7 glyph keeps its shape when stretched
     float u0 = (cell * 8 + (solid ? 0.5f : 1.5f)) / FONT_W;
     float u1 = (cell * 8 + (solid ? 7.5f : 5.5f)) / FONT_W;
@@ -361,6 +622,14 @@ void quad(Vtx *v, float cx, float cy, float rx, float ry, float w, float h, uint
     v[3] = q[2]; v[4] = q[1]; v[5] = q[3];
 }
 void quad(Vtx *v, float cx, float cy, float r, float w, float h, uint32_t color) { quad(v, cx, cy, r, r, w, h, color); }
+void icon_quad(Vtx *v, float cx, float cy, float half, float w, float h, uint32_t color) {
+    float x0 = (cx - half / g_aspect) * w, x1 = (cx + half / g_aspect) * w;
+    float y0 = (cy - half) * h, y1 = (cy + half) * h;
+    Vtx q[4] = {{x0, y0, 0, 1, color, 0, 0}, {x1, y0, 0, 1, color, 1, 0},
+                {x0, y1, 0, 1, color, 0, 1}, {x1, y1, 0, 1, color, 1, 1}};
+    v[0] = q[0]; v[1] = q[1]; v[2] = q[2];
+    v[3] = q[2]; v[4] = q[1]; v[5] = q[3];
+}
 } // namespace
 
 void touch_draw(IDirect3DDevice9 *d) {
@@ -377,6 +646,7 @@ void touch_draw(IDirect3DDevice9 *d) {
     if (!g_font) make_font_texture(d);
     if (!g_state) d->CreateStateBlock(D3DSBT_ALL, &g_state);
     if (!g_tex || !g_font || !g_state) { bb->Release(); return; }
+    (void)gles_overlay_begin((uint32_t)desc.Width, (uint32_t)desc.Height);
     g_state->Capture();
     d->GetRenderTarget(0, &old);
     d->SetRenderTarget(0, bb);
@@ -386,7 +656,7 @@ void touch_draw(IDirect3DDevice9 *d) {
     d->SetVertexShader(nullptr);
     d->SetPixelShader(nullptr);
     d->SetFVF(D3DFVF_XYZRHW | D3DFVF_DIFFUSE | D3DFVF_TEX1);
-    d->SetTexture(0, g_tex);
+    touch_set_tex(d, g_tex);
     for (int s = 1; s < 8; s++) d->SetTexture(s, nullptr);
     d->SetRenderState(D3DRS_ZENABLE, FALSE);
     d->SetRenderState(D3DRS_ZWRITEENABLE, FALSE);
@@ -443,20 +713,51 @@ void touch_draw(IDirect3DDevice9 *d) {
         }
     }
     for (int i = 0; on && i < NB; i++) {
+        if (!button_visible(g_btn[i])) continue;
         float bx, by;
-        touch::button_pos(k_buttons[i], g_aspect, &bx, &by);
-        uint32_t col = k_buttons[i].color;
+        button_pos_ui(g_btn[i], g_aspect, &bx, &by);
+        uint32_t col = g_touch_colored ? g_btn[i].color : 0xFFE8E8E8u;
         uint32_t a;
-        if (k_buttons[i].trig == 1) a = g_lt ? 0xF0 : 0x90;
-        else if (k_buttons[i].trig == 2) a = g_rt ? 0xF0 : 0x90;
-        else a = (g_buttons & k_buttons[i].bit) ? 0xF0 : 0x90;
-        quad(v + 6 * n++, bx, by, k_buttons[i].r, w, h, (col & 0xFFFFFF) | a << 24);
+        if (g_btn[i].trig == 1) a = g_lt ? 0xF0 : 0x90;
+        else if (g_btn[i].trig == 2) a = g_rt ? 0xF0 : 0x90;
+        else a = (g_buttons & g_btn[i].bit) ? 0xF0 : 0x90;
+        quad(v + 6 * n++, bx, by, g_btn[i].r, w, h, (col & 0xFFFFFF) | a << 24);
     }
-    d->DrawPrimitiveUP(D3DPT_TRIANGLELIST, 2 * n, v, sizeof(Vtx));
+    for (int i = 0; on && g_hot_on && i < 8; i++) {
+        float bx, by;
+        touch::button_pos(g_hotkeys[i], g_aspect, &bx, &by);
+        quad(v + 6 * n++, bx, by, g_hotkeys[i].r, w, h, 0x90FFFFFF);
+    }
+    touch_draw_up(d, 2 * n, v);
+    // Custom PNG icons from port/icons/<button>.png, if present.
+    if (on) {
+        for (int i = 0; i < NB; i++) {
+            if (!button_visible(g_btn[i])) continue;
+            float bx, by;
+            button_pos_ui(g_btn[i], g_aspect, &bx, &by);
+            if (IDirect3DTexture9 *tex = load_icon(d, g_btn[i].name)) {
+                Vtx q[6];
+                icon_quad(q, bx, by, g_btn[i].r * 0.88f, w, h, 0xFFFFFFFFu);
+                touch_set_tex(d, tex);
+                touch_draw_up(d, 2, q);
+            }
+        }
+        for (int i = 0; g_hot_on && i < 8; i++) {
+            float bx, by;
+            touch::button_pos(g_hotkeys[i], g_aspect, &bx, &by);
+            if (IDirect3DTexture9 *tex = load_icon(d, g_hotkeys[i].name)) {
+                Vtx q[6];
+                icon_quad(q, bx, by, g_hotkeys[i].r * 0.90f, w, h, 0xFFFFFFFFu);
+                touch_set_tex(d, tex);
+                touch_draw_up(d, 2, q);
+            }
+        }
+        touch_set_tex(d, g_tex);
+    }
     // The keyboard icon and the button labels use their own atlas (crisp solid
     // rectangles and glyphs), so they go in a second batch with the same states.
     {
-        Vtx tv[6 * 96];
+        Vtx tv[6 * 160];
         int tn = 0;
         {  // keyboard button: dark body with light keys and a space bar
             float kx, ky, r = k_kbd.r;
@@ -466,7 +767,7 @@ void touch_draw(IDirect3DDevice9 *d) {
             uint32_t body = active ? 0xD8303030 : 0xB8303030;
             uint32_t key = active ? 0xF0FFFFFF : 0xB0FFFFFF;
             auto rect = [&](float x0, float y0, float x1, float y1, uint32_t c) {
-                cell_quad(tv + 6 * tn++, 9, x0, y0, x1, y1, c);
+                cell_quad(tv + 6 * tn++, SOLID_CELL, x0, y0, x1, y1, c);
             };
             rect(x - 0.66f * s, y - 0.40f * s, x + 0.66f * s, y + 0.40f * s, body);
             float kw = 0.17f * s, kh = 0.14f * s, gx = 0.24f * s;
@@ -477,25 +778,28 @@ void touch_draw(IDirect3DDevice9 *d) {
             rect(x - 0.30f * s, y + 0.20f * s - kh / 2, x + 0.30f * s, y + 0.20f * s + kh / 2, key);
         }
         for (int i = 0; on && i < NB; i++) {
+            if (!button_visible(g_btn[i])) continue;
+            if (load_icon(d, g_btn[i].name)) continue;
             float bx, by;
-            touch::button_pos(k_buttons[i], g_aspect, &bx, &by);
-            uint32_t col = k_buttons[i].text;
-            if (k_buttons[i].label) {
-                int len = (int)strlen(k_buttons[i].label);
-                float size = k_buttons[i].r * h * 0.55f;
+            button_pos_ui(g_btn[i], g_aspect, &bx, &by);
+            uint32_t col = g_btn[i].text;
+            if (g_btn[i].label) {
+                if (!g_touch_labels) continue;
+                int len = (int)strlen(g_btn[i].label);
+                float size = g_btn[i].r * h * 0.55f;
                 // shrink long labels to stay inside the disc
                 float adv = size * 6.4f / 7.f, gw = size * 5.f / 7.f;
                 float span = (len - 1) * adv + gw;
-                float maxw = k_buttons[i].r * h * 1.55f;
+                float maxw = g_btn[i].r * h * 1.55f;
                 if (span > maxw) size *= maxw / span;
-                text_px(tv, &tn, k_buttons[i].label, bx, by, size, w, h, col);
+                text_px(tv, &tn, g_btn[i].label, bx, by, size, w, h, col);
                 continue;
             }
-            float x = bx * w, y = by * h, s = k_buttons[i].r * h;
+            float x = bx * w, y = by * h, s = g_btn[i].r * h;
             auto rect = [&](float x0, float y0, float x1, float y1) {
-                cell_quad(tv + 6 * tn++, 9, x0, y0, x1, y1, col);
+                cell_quad(tv + 6 * tn++, SOLID_CELL, x0, y0, x1, y1, col);
             };
-            if (!strcmp(k_buttons[i].name, "Back")) {
+            if (!strcmp(g_btn[i].name, "Back")) {
                 // two overlapping windows, centred on the disc
                 float bw = s * 0.78f, bh = s * 0.62f, t = s * 0.13f;
                 auto frame = [&](float x0, float y0, float x1, float y1) {
@@ -512,9 +816,17 @@ void touch_draw(IDirect3DDevice9 *d) {
                     rect(x - bw / 2, y + k * gap - bh / 2, x + bw / 2, y + k * gap + bh / 2);
             }
         }
-        d->SetTexture(0, g_font);
-        d->DrawPrimitiveUP(D3DPT_TRIANGLELIST, 2 * tn, tv, sizeof(Vtx));
+        for (int i = 0; on && g_hot_on && i < 8; i++) {
+            if (load_icon(d, g_hotkeys[i].name)) continue;
+            float bx, by;
+            touch::button_pos(g_hotkeys[i], g_aspect, &bx, &by);
+            float size = g_hotkeys[i].r * h * 0.95f;
+            text_px(tv, &tn, g_hotkeys[i].label, bx, by, size, w, h, g_hotkeys[i].text);
+        }
+        touch_set_tex(d, g_font);
+        touch_draw_up(d, 2 * tn, tv);
     }
+    gles_overlay_end();
     d->EndScene();
     d->SetRenderTarget(0, old);
     if (old) old->Release();
@@ -922,16 +1234,22 @@ extern "C" void touch_setup_guest(void) {
      * ("<touch> <nintendo> <camera: 0 stick, 1 drag>"). Configs from before the
      * camera row have two fields and start in drag mode. */
     if (FILE *f = fopen(cfg_path().c_str(), "r")) {
-        int t = 1, n = 0, c = 1;
-        if (fscanf(f, "%d %d %d", &t, &n, &c) >= 1) {
+        int t = 1, n = 0, c = 1, labels = 1, colored = 1, sens = 1, hot = 0, ctx = 0;
+        if (fscanf(f, "%d %d %d %d %d %d %d %d", &t, &n, &c, &labels, &colored, &sens, &hot, &ctx) >= 1) {
             g_touch_on = t != 0;
             g_nintendo = n != 0;
             g_camera_drag = c != 0;
+            g_touch_labels = labels != 0;
+            g_touch_colored = colored != 0;
+            g_camera_sens = sens;
+            g_hot_on = hot != 0;
+            g_touch_contextual = ctx != 0;
         }
         fclose(f);
     } else {
         g_camera_drag = true;
     }
+    load_layout();
     input_set_nintendo(g_nintendo);
     return;
 #endif

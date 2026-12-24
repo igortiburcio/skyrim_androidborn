@@ -11,6 +11,81 @@ Skyrim Androidborn is a fork of
 [ttom795/Skyrim_Android](https://github.com/ttom795/Skyrim_Android), developed
 independently.
 
+## 1.2.1 — 2026-12-24
+
+Rare game actions that reached a missing native routine no longer stop the game.
+
+### Fixes
+- [Six game routines missing from the native build are now compiled in — rare actions and scenes no longer close the game with a missing-code error] Every direct call is checked against the native function table so a missing routine is caught before release.
+- [All uncovered ranges of the game code are audited and classified — future builds catch missing code before players hit it] The report separates real code from data tables, strings and padding.
+
+## 1.2.0 — 2026-12-19
+
+More controls on the touch overlay, steadier controller input, a clearer
+launcher, safer plugin/mod loading and experimental performance options.
+
+### New
+- [Sneak and Toggle POV buttons on the touch overlay — play without a controller] L3 sits beside the left stick and R3 beside the camera, so crouching and changing view are one tap away.
+- [Dragging from a touch button also turns the camera — look around without lifting your finger first] In Touch drag mode, sliding away from a held button moves the view while the button releases when the finger leaves it.
+- [Android gamepads without a controller mapping use a standard fallback — more controllers work without setup] Sticks, triggers, D-pad and buttons are read through the standard Android layout when SDL does not recognise the pad.
+- [Touch layout editor drags and saves every control — place buttons where your thumbs reach] The layout lives in port/save/touch_layout.cfg; Reset returns to the built-in layout.
+- [Optional hotkey buttons 1-8 on the touch overlay — trigger favourite keys without a keyboard] Enable them in Input/Output and drag them in the layout editor.
+- [Custom PNG icons in port/icons — replace any touch button picture] Drop A.png, B.png or another button-name PNG and restart; delete it to return to the drawn symbol.
+- [Contextual touch visibility hides A when nothing is usable and RB without a shout — fewer dead buttons on screen] The HUD movie's ActivateButton and CompassShoutMeter state are polled each frame; off by default in Input/Output.
+- [Checkerboard render path halves viewport height and rebuilds full lines at Present — fewer pixels shaded in the main scene] The bridge scales backbuffer viewports/scissors to half height and reconstructs the missing lines vertically at Present; off by default in Advanced.
+- [Renderer choice in Advanced probes OpenGL ES 3 before startup and falls back to DXVK/Vulkan automatically — the game always starts even when GLES is unavailable] The GLES probe compiles a real shader, uploads a texture, draws into an FBO and checks the pixel before deciding, logs its GL version, and keeps DXVK as the working backend.
+- [D3D9 to GLES 3 translation layer handles format mapping, textures, shader program, VBOs, state, FBO render targets, clear, draw and readback — the probe now exercises the real layer instead of raw GL calls]
+- [D3D9 shader bytecode translator handles vs_2_0/3_0 and ps_2_0/3_0 ALU, DP3/DP4, MAD, RCP/RSQ, FRC/ABS, LRP/POW and TEXLD — shaders outside the subset signal fallback] The translated GLSL ES 3.00 is compiled and linked through the active GLES 3 render layer during the self-test.
+- [GLES 3 render layer accepts vertex/index buffers, D3D9 vertex declarations and indexed draws — the self-test now draws through the same resource and declaration path the game uses]
+- [Vertex declaration usage to GLES attribute slot mapping — positions, texture coordinates, colours, normals, tangents and blend data get stable slots]
+- [D3D9 render/sampler state translation to GLES state — depth test/write/function, blend factors, cull, scissor, filter, wrap and address modes are tracked from the real bridge stream]
+- [GLES 3 layer accepts vertex/index buffers, D3D9 vertex declarations and indexed draws — the self-test draws through the same resource and declaration path as the game]
+- [D3D9 shader translator covers CMP, CND, DP2ADD, DSX/DSY, TEXKILL, TEXCOORD, MOVA and wider input/temp/sampler declaration sets — more engine shaders translate before fallback]
+- [SKSE loader runs SKSEPlugin_Query before Load when a plugin exports it — plugins that reject loading are skipped cleanly]
+- [GLES renderer shadow-audits the real D3D9 game stream before switching — textures, vertex declarations, shader bytecode and draws are checked against the translation tables while DXVK stays active]
+- [Vertex declaration type and usage translation for the GLES backend — positions, normals, colors, texture coordinates and packed formats map to GLES attributes]
+- [Checkerboard render path also scales partial Clear rectangles — no stale strips when the engine clears a sub-rect]
+- [D3D9 to GLES format mapping for color, depth and compressed textures — the GLES translation layer has tested format rules]
+- [SKSE interpreter adds loop/loope/loopne, jecxz, packed SSE integer add/sub/and/or and scalar SSE float conversion/arithmetic — more compiled plugin code runs before a skip]
+- [Launcher writes only the settings that changed — hand edits to SkyrimPrefs.ini and Skyrim.ini stay] The new Reapply preset button writes the whole preset again when you want a clean start.
+- [Input/Output tab collects touch, camera, colour and audio choices — one place for controls] Button labels, colour tint, camera sensitivity and OpenSL ES / AAudio output are one row each.
+- [Advanced tab groups CPU cores and experimental speed-ups — tune the game without editing files] CPU cores, disable grass, particle quality, shorter distances, bilinear filtering, frame generation and the Direct3D lock are optional and off unless chosen.
+- [FPS counter has Off, Frame rate and Full modes — see CPU, GPU and memory only when you want] Full mode uses DXVK's frame time, memory and GPU load readouts.
+- [Frame generation presents 2x or 3x frames — crossfade and motion-compensated modes for slow scenes] Off by default; motion compensation reads the frames back and estimates 16x16 block motion on the CPU, so it is intended for small test resolutions.
+- [Plugin load order skips plugins with missing masters and marks Special Edition files — a broken master no longer crashes at launch] Mods with brackets in their names load normally too.
+- [Special Edition BSA archives are converted to Legendary Edition archives in port/bsa_converted — textures, strings, scripts, interface files and sounds load without replacing your mod] The conversion is best-effort and leaves the original archive untouched.
+- [SKSE plugins are scanned and classified in the log — a damaged or 64-bit plugin is named without stopping the game] Enable SKSE plugins in Advanced to try 32-bit plugins through the built-in interpreter; a plugin with missing imports or unsupported code is skipped safely.
+- [The SKSE interpreter covers SSE moves/xor, byte/string copies, division, bswap, pushad/popad, bt/bsf, cmpxchg, xadd, rdtsc and cpuid — more compiled plugins get past startup] The loader exposes plugin handle, release index, query, plugin-info and the remaining interface pointer callbacks.
+- [Play checks the game language files first — a missing translation is named before the game closes] Use English appears in the dialog when the English files are installed.
+- [Android performance hint follows the frame cap — a capped frame rate uses less power and runs cooler]
+
+- [GLES 3 render layer now compiles and links real D3D9 vertex/pixel shader pairs, uploads per-stage float/int constants and binds up to 16 texture samplers — active draws use the game's shader programs instead of a placeholder quad] Alpha-test state is applied in the translated fragment shader and unsupported implementations still trigger the automatic DXVK fallback.
+- [Shader translator emits complete GLSL ES 3.00 programs with main(), DCL semantic inputs/outputs, ps_2_0 implicit r0 output, DEF/DEFI/DEFB constants, partial write masks, saturation, relative constant addressing, IF/ELSE/ENDIF, REP/ENDREP, LOOP/ENDLOOP, BREAK/BREAKC, SETP and predicated instructions — more Skyrim shaders translate without falling back] New ALU/TEX coverage includes EXP/LOG, LIT/DST, SINCOS, matrix ops, TEXLDL and cube/volume sampler declarations.
+- [GLES active route now mirrors viewport and scissor coordinates, blend equations/factors, stencil state, color write masks, D3D9 alpha test, additional texture formats (L8/A8/A8L8/L16/R16F/R32F/16-bit RGBA), compressed texture creation and pressure-aware texture uploads — fewer stream calls stop at unknown states] The presentation path skips the separate checkerboard pass when a full GLES frame is shown so the two render paths cannot corrupt each other.
+- [SKSE interpreter adds 16/8-bit division, IMUL immediates, SHLD/SHRD, CBW/CWDE, SSE sqrt/min/max/rcp/rsqrt, CMPS/CMPPS, MOVMSKPS, PSHUFD/LW/HW, MOVQ, ANDNPS/PANDN, integer SSE compares and string CMPS/SCAS — more compiled plugin startup code runs safely] The opt-in loader also exposes a minimal SKSE messaging interface (QueryInterface id 1, RegisterListener/Dispatch/GetEventName/GetVersion) for plugins that request it.
+- [GLES 3 now presents the game frame directly with eglSwapBuffers on the Android game window instead of copying it into the DXVK backbuffer — the visible main-window frame is GLES-rendered without DXVK presenting on it] DXVK surface creation is deferred while GLES owns the window, and the EGL surface is released on failure so the automatic DXVK fallback can take over the same window.
+- [Touch controls, custom PNG icons and the button-label atlas are mirrored into the direct GLES frame — the overlay stays on top of the GLES-rendered game without DXVK presenting the main window] The same XYZRHW textured quads are drawn by a small GLES overlay program and texture cache.
+- [GLES active route adds non-texture render targets, StretchRect blits and ColorFill — auxiliary D3D9 surfaces render through the GLES target path] Viewport and scissor rects are converted from D3D9 top-left to GLES bottom-left coordinates.
+- [Unsupported guest operations (UpdateTexture/UpdateSurface/GetRenderTargetData, cube/volume textures and patch draws) now disable the active GLES route instead of drawing a silently wrong frame — the DXVK fallback is chosen immediately]
+- [UpdateTexture, UpdateSurface and GetRenderTargetData are translated in the active GLES route — dynamic texture/surface copies and render-target readbacks stay in sync without triggering the DXVK fallback] Surface locks and system-memory buffers upload into the matching GLES texture before copies.
+- [Cube and volume textures are created, uploaded and sampled through matching GLES targets, including compressed cube faces — sky/reflection cube maps and volume textures can stay on the GLES route]
+- [Checkerboard reconstruction runs inside the direct GLES presentation shader instead of only on the DXVK backbuffer — the half-height scene is rebuilt to the full game frame on the GLES swap path] Viewport, scissor and clear rectangles are scaled for the GLES checkerboard pass too.
+- [Render-target textures use their own orientation and per-target clip-Y flip, viewport/scissor and blit rules — auxiliary render targets no longer appear vertically inverted when sampled by later draws]
+- [Partial Clear rectangles, offscreen plain surfaces and locked surface uploads are mirrored to the GLES route — more of the engine surface-update stream avoids the fallback]
+- [Frame generation now runs on the direct GLES presentation path: 2x/3x crossfade blends the current GLES frame with the previous one in a GLES shader and motion-compensated modes compute CPU blocks and upload the interpolated frames — both generate multiple eglSwapBuffers frames without the DXVK backbuffer]
+- [The touch overlay is rendered once into a GLES texture and composited into every generated/presented frame, so generated frames stay sharp and keep the controls on top without re-running the overlay for each output]
+- [GLES accepts all mip-level uploads (base level is sampled), ATI/BC DXT2/DXT4 variants, A8B8G8R8/X8B8G8R8 and G16R16 formats — texture streaming no longer trips the fallback on extra mip levels or these formats]
+- [ProcessVertices now mirrors its transformed destination vertex buffer into the GLES VBO, and partial cube-face / volume box uploads use GLES sub-image updates — more of the D3D9 processing and dynamic texture stream stays on the GLES route]
+- [MRT render-target slots 1-3 attach to the primary GLES FBO with matching color outputs, and N-patch DrawRectPatch/DrawTriPatch calls no longer disable the active route (the host DXVK stub returns invalidcall for patches as well)]
+
+### Fixes
+- [Touch buttons release when your finger slides off them — actions stop when you move away] The overlay no longer keeps the last button pressed.
+- [The fixed look stick responds with less thumb travel — aiming feels quicker] Small movements start turning the camera instead of sitting inside the game's deadzone.
+- [Controller vertical movement stays centred at rest — no small drift when a stick is released] Y-axis input is converted cleanly in both directions.
+- [Controllers that report movement and buttons together keep working on Android — analog sticks and triggers stay responsive] Movement events are no longer dropped when a pad combines input sources.
+- [Log opens before the native code loads — even an immediate start crash leaves its reason in log.txt] If the game folder cannot be written, the log goes to the app's external files folder.
+- [Folder browser keeps Up a level at the top and sorts folders A to Z — finding the right folder takes fewer taps]
+
 ## 1.1.8 — 2026-12-11
 
 A long session no longer ends with "out of COM objects".

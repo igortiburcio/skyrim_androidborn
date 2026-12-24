@@ -89,15 +89,20 @@ public final class PluginsSection implements LauncherWindow.Content {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         lp.topMargin = widgets.dp(8);
 
-        SelectRow row = SelectRow.toggle(widgets, plugin.name,
+        String label = plugin.name;
+        if (plugin.blocked())
+            label += "  (missing: " + String.join(", ", plugin.missingMasters) + ")";
+        else if (plugin.specialEdition)
+            label += "  (SE)";
+        SelectRow row = SelectRow.toggle(widgets, label,
                 plugin.on || plugin.alwaysOn(),
                 r -> {
-                    if (!plugin.alwaysOn()) {
+                    if (!plugin.alwaysOn() && !plugin.blocked()) {
                         plugin.on = r.on();
                         registry.save();
                     }
                 });
-        if (plugin.alwaysOn()) row.setRowEnabled(false);
+        if (plugin.alwaysOn() || plugin.blocked()) row.setRowEnabled(false);
         wrapper.addView(row, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         if (firstRow == null) firstRow = row;
 

@@ -4,8 +4,12 @@
 #include "input_merge.h"
 #include <SDL2/SDL.h>
 
-static SDL_GameController *g_pads[4];
-static SDL_JoystickID g_pad_id[4];   /* instance id of the pad in each slot */
+typedef struct {
+    SDL_GameController *gc;  /* mapped pad, NULL for the raw fallback */
+    SDL_Joystick *joy;       /* raw fallback pad when there is no SDL mapping */
+    SDL_JoystickID id;
+} InputPad;
+static InputPad g_pads[4];
 static RTPadState g_virt;
 static uint32_t g_packet;
 static int g_nintendo;  /* swap A/B and X/Y on physical controllers */
@@ -46,27 +50,70 @@ void input_set_virtual(uint16_t buttons, int16_t lx, int16_t ly, int16_t rx, int
     g_packet++;
 }
 
+static int pad_open(const InputPad *p) { return p->gc != NULL || p->joy != NULL; }
+
+static void close_pad(InputPad *p) {
+    if (p->gc) SDL_GameControllerClose(p->gc);
+    if (p->joy) SDL_JoystickClose(p->joy);
+    p->gc = NULL;
+    p->joy = NULL;
+    p->id = -1;
+}
+
 /* Opens joystick `index` in the first free slot. A pad that is already open is
- * closed again, so an add event and the startup scan cannot open it twice. */
+ * closed again, so an add event and the startup scan cannot open it twice.
+ * Controllers SDL does not know are opened as raw joysticks on Android and
+ * read with the standard Android gamepad button/axis layout. */
 static void open_pad(int index) {
-    if (!SDL_IsGameController(index)) return;  /* no gamepad mapping: nothing to read */
-    SDL_GameController *p = SDL_GameControllerOpen(index);
-    if (!p) {
-        LOG("input: joystick %d left alone (%s)", index, SDL_GetError());
-        return;
-    }
-    SDL_JoystickID id = SDL_JoystickInstanceID(SDL_GameControllerGetJoystick(p));
-    for (int i = 0; i < 4; i++)
-        if (g_pads[i] && g_pad_id[i] == id) { SDL_GameControllerClose(p); return; }
-    for (int i = 0; i < 4; i++)
-        if (!g_pads[i]) {
-            g_pads[i] = p;
-            g_pad_id[i] = id;
-            LOG("input: pad %d = %s", i, SDL_GameControllerName(p));
+    SDL_GameController *gc = NULL;
+    SDL_Joystick *joy = NULL;
+    SDL_JoystickID id = (SDL_JoystickID)-1;
+    const char *name = NULL;
+    int fallback = 0;
+    if (SDL_IsGameController(index)) {
+        gc = SDL_GameControllerOpen(index);
+        if (!gc) {
+            LOG("input: joystick %d left alone (%s)", index, SDL_GetError());
             return;
         }
-    LOG("input: no free slot for %s", SDL_GameControllerName(p));
-    SDL_GameControllerClose(p);
+        id = SDL_JoystickInstanceID(SDL_GameControllerGetJoystick(gc));
+        name = SDL_GameControllerName(gc);
+    } else {
+#ifdef __ANDROID__
+        joy = SDL_JoystickOpen(index);
+        if (!joy) {
+            LOG("input: joystick %d left alone (%s)", index, SDL_GetError());
+            return;
+        }
+        if (SDL_JoystickNumButtons(joy) == 0 && SDL_JoystickNumAxes(joy) < 2) {
+            SDL_JoystickClose(joy);
+            return;
+        }
+        id = SDL_JoystickInstanceID(joy);
+        name = SDL_JoystickName(joy);
+        fallback = 1;
+#else
+        return;
+#endif
+    }
+    for (int i = 0; i < 4; i++)
+        if (pad_open(&g_pads[i]) && g_pads[i].id == id) {
+            if (gc) SDL_GameControllerClose(gc);
+            if (joy) SDL_JoystickClose(joy);
+            return;
+        }
+    for (int i = 0; i < 4; i++)
+        if (!pad_open(&g_pads[i])) {
+            g_pads[i].gc = gc;
+            g_pads[i].joy = joy;
+            g_pads[i].id = id;
+            LOG("input: pad %d = %s (%s)", i, name ? name : "controller",
+                fallback ? "raw fallback" : "game controller");
+            return;
+        }
+    LOG("input: no free slot for %s", name ? name : "controller");
+    if (gc) SDL_GameControllerClose(gc);
+    if (joy) SDL_JoystickClose(joy);
 }
 
 /* Opens the pads that were already attached before the event pump started
@@ -74,8 +121,8 @@ static void open_pad(int index) {
 void input_scan_pads(void) {
     int n = SDL_NumJoysticks();
     for (int i = 0; i < n; i++) {
-        LOG("input: joystick %d = %s%s", i, SDL_JoystickNameForIndex(i),
-            SDL_IsGameController(i) ? "" : " (no gamepad mapping)");
+        LOG("input: joystick %d = %s (%s)", i, SDL_JoystickNameForIndex(i),
+            SDL_IsGameController(i) ? "game controller" : "raw fallback");
         open_pad(i);
     }
 }
@@ -87,12 +134,16 @@ void input_handle_event(const SDL_Event *e) {
     case SDL_CONTROLLERDEVICEADDED:
         open_pad(e->cdevice.which);
         break;
+    case SDL_JOYDEVICEADDED:
+        open_pad(e->jdevice.which);
+        break;
     case SDL_CONTROLLERDEVICEREMOVED:
         for (int i = 0; i < 4; i++)
-            if (g_pads[i] && g_pad_id[i] == e->cdevice.which) {
-                SDL_GameControllerClose(g_pads[i]);
-                g_pads[i] = NULL;
-            }
+            if (g_pads[i].gc && g_pads[i].id == e->cdevice.which) close_pad(&g_pads[i]);
+        break;
+    case SDL_JOYDEVICEREMOVED:
+        for (int i = 0; i < 4; i++)
+            if (g_pads[i].joy && g_pads[i].id == e->jdevice.which) close_pad(&g_pads[i]);
         break;
     case SDL_KEYDOWN:
     case SDL_KEYUP:
@@ -117,26 +168,48 @@ void input_handle_event(const SDL_Event *e) {
 }
 
 /* Reads one physical pad into an XInput-shaped report. */
-static void read_pad(SDL_GameController *p, RTPadState *s) {
-    static const struct { SDL_GameControllerButton b; uint16_t bit; } map[] = {
-        {SDL_CONTROLLER_BUTTON_DPAD_UP, 0x1}, {SDL_CONTROLLER_BUTTON_DPAD_DOWN, 0x2},
-        {SDL_CONTROLLER_BUTTON_DPAD_LEFT, 0x4}, {SDL_CONTROLLER_BUTTON_DPAD_RIGHT, 0x8},
-        {SDL_CONTROLLER_BUTTON_START, 0x10}, {SDL_CONTROLLER_BUTTON_BACK, 0x20},
-        {SDL_CONTROLLER_BUTTON_LEFTSTICK, 0x40}, {SDL_CONTROLLER_BUTTON_RIGHTSTICK, 0x80},
-        {SDL_CONTROLLER_BUTTON_LEFTSHOULDER, 0x100}, {SDL_CONTROLLER_BUTTON_RIGHTSHOULDER, 0x200},
-        {SDL_CONTROLLER_BUTTON_A, 0x1000}, {SDL_CONTROLLER_BUTTON_B, 0x2000},
-        {SDL_CONTROLLER_BUTTON_X, 0x4000}, {SDL_CONTROLLER_BUTTON_Y, 0x8000},
-    };
+static const struct { SDL_GameControllerButton b; uint16_t bit; } k_pad_buttons[] = {
+    {SDL_CONTROLLER_BUTTON_DPAD_UP, 0x1}, {SDL_CONTROLLER_BUTTON_DPAD_DOWN, 0x2},
+    {SDL_CONTROLLER_BUTTON_DPAD_LEFT, 0x4}, {SDL_CONTROLLER_BUTTON_DPAD_RIGHT, 0x8},
+    {SDL_CONTROLLER_BUTTON_START, 0x10}, {SDL_CONTROLLER_BUTTON_BACK, 0x20},
+    {SDL_CONTROLLER_BUTTON_LEFTSTICK, 0x40}, {SDL_CONTROLLER_BUTTON_RIGHTSTICK, 0x80},
+    {SDL_CONTROLLER_BUTTON_LEFTSHOULDER, 0x100}, {SDL_CONTROLLER_BUTTON_RIGHTSHOULDER, 0x200},
+    {SDL_CONTROLLER_BUTTON_A, 0x1000}, {SDL_CONTROLLER_BUTTON_B, 0x2000},
+    {SDL_CONTROLLER_BUTTON_X, 0x4000}, {SDL_CONTROLLER_BUTTON_Y, 0x8000},
+};
+
+static void read_pad(const InputPad *p, RTPadState *s) {
     memset(s, 0, sizeof *s);
-    for (unsigned i = 0; i < sizeof map / sizeof map[0]; i++)
-        if (SDL_GameControllerGetButton(p, map[i].b)) s->buttons |= map[i].bit;
+    if (p->gc) {
+        SDL_GameController *gc = p->gc;
+        for (unsigned i = 0; i < sizeof k_pad_buttons / sizeof k_pad_buttons[0]; i++)
+            if (SDL_GameControllerGetButton(gc, k_pad_buttons[i].b)) s->buttons |= k_pad_buttons[i].bit;
+        s->lt = (uint8_t)(SDL_GameControllerGetAxis(gc, SDL_CONTROLLER_AXIS_TRIGGERLEFT) >> 7);
+        s->rt = (uint8_t)(SDL_GameControllerGetAxis(gc, SDL_CONTROLLER_AXIS_TRIGGERRIGHT) >> 7);
+        s->lx = SDL_GameControllerGetAxis(gc, SDL_CONTROLLER_AXIS_LEFTX);
+        s->ly = rt_axis_invert(SDL_GameControllerGetAxis(gc, SDL_CONTROLLER_AXIS_LEFTY));
+        s->rx = SDL_GameControllerGetAxis(gc, SDL_CONTROLLER_AXIS_RIGHTX);
+        s->ry = rt_axis_invert(SDL_GameControllerGetAxis(gc, SDL_CONTROLLER_AXIS_RIGHTY));
+    } else if (p->joy) {
+        SDL_Joystick *j = p->joy;
+        int axes = SDL_JoystickNumAxes(j);
+        /* Android's raw SDL button indices follow the SDL controller button
+         * order (A, B, X, Y, Back, Guide, Start, sticks, shoulders, D-pad). */
+        for (unsigned i = 0; i < sizeof k_pad_buttons / sizeof k_pad_buttons[0]; i++)
+            if (SDL_JoystickGetButton(j, (int)k_pad_buttons[i].b)) s->buttons |= k_pad_buttons[i].bit;
+        if (axes >= 6) {
+            s->lt = rt_trigger_u8(SDL_JoystickGetAxis(j, 4));
+            s->rt = rt_trigger_u8(SDL_JoystickGetAxis(j, 5));
+        } else {
+            if (SDL_JoystickGetButton(j, 15)) s->lt = 255;  /* raw L2 button */
+            if (SDL_JoystickGetButton(j, 16)) s->rt = 255;  /* raw R2 button */
+        }
+        if (axes > 0) s->lx = SDL_JoystickGetAxis(j, 0);
+        if (axes > 1) s->ly = rt_axis_invert(SDL_JoystickGetAxis(j, 1));
+        if (axes > 2) s->rx = SDL_JoystickGetAxis(j, 2);
+        if (axes > 3) s->ry = rt_axis_invert(SDL_JoystickGetAxis(j, 3));
+    }
     if (g_nintendo) s->buttons = rt_pad_nintendo(s->buttons);
-    s->lt = (uint8_t)(SDL_GameControllerGetAxis(p, SDL_CONTROLLER_AXIS_TRIGGERLEFT) >> 7);
-    s->rt = (uint8_t)(SDL_GameControllerGetAxis(p, SDL_CONTROLLER_AXIS_TRIGGERRIGHT) >> 7);
-    s->lx = SDL_GameControllerGetAxis(p, SDL_CONTROLLER_AXIS_LEFTX);
-    s->ly = (int16_t)~SDL_GameControllerGetAxis(p, SDL_CONTROLLER_AXIS_LEFTY);
-    s->rx = SDL_GameControllerGetAxis(p, SDL_CONTROLLER_AXIS_RIGHTX);
-    s->ry = (int16_t)~SDL_GameControllerGetAxis(p, SDL_CONTROLLER_AXIS_RIGHTY);
 }
 
 static void fill_state(int idx, uint32_t g) {
@@ -148,21 +221,21 @@ static void fill_state(int idx, uint32_t g) {
          * every pad into that slot: the integrated controls and a docked
          * controller both drive the game, whichever SDL opened first. */
         for (int i = 0; i < 4; i++)
-            if (g_pads[i]) {
+            if (pad_open(&g_pads[i])) {
                 RTPadState one;
-                read_pad(g_pads[i], &one);
+                read_pad(&g_pads[i], &one);
                 rt_pad_merge(&s, &one);
             }
 #else
-        if (g_pads[0]) read_pad(g_pads[0], &s);
+        if (pad_open(&g_pads[0])) read_pad(&g_pads[0], &s);
 #endif
         s.buttons |= g_virt.buttons | skip_tap();
         if (g_virt.lt) s.lt = g_virt.lt;
         if (g_virt.rt) s.rt = g_virt.rt;
         if (g_virt.lx || g_virt.ly) { s.lx = g_virt.lx; s.ly = g_virt.ly; }
         if (g_virt.rx || g_virt.ry) { s.rx = g_virt.rx; s.ry = g_virt.ry; }
-    } else if (idx < 4 && g_pads[idx]) {
-        read_pad(g_pads[idx], &s);
+    } else if (idx < 4 && pad_open(&g_pads[idx])) {
+        read_pad(&g_pads[idx], &s);
     }
     {   /* a new packet number whenever the reported state changes */
         static RTPadState last[4];
@@ -183,7 +256,7 @@ static void fill_state(int idx, uint32_t g) {
     M16(g + 14) = (uint16_t)s.ry;
 }
 
-static int connected(uint32_t i) { return i == 0 || (i < 4 && g_pads[i]); }
+static int connected(uint32_t i) { return i == 0 || (i < 4 && pad_open(&g_pads[i])); }
 
 SHIM(XInputGetState) {
     uint32_t i = ARG(0);
@@ -192,7 +265,7 @@ SHIM(XInputGetState) {
         static uint8_t seen[4];
         if (i < 4 && !seen[i]) {
             seen[i] = 1;
-            LOG("input: game reads XInput pad %u (%s)", i, g_pads[i] ? "controller open" : "virtual only");
+            LOG("input: game reads XInput pad %u (%s)", i, pad_open(&g_pads[i]) ? "controller open" : "virtual only");
         }
     }
     fill_state((int)i, ARG(1));
@@ -201,8 +274,8 @@ SHIM(XInputGetState) {
 SHIM(XInputSetState) {
     uint32_t i = ARG(0);
     if (!connected(i)) RET(1167, 2);
-    if (i < 4 && g_pads[i])
-        SDL_GameControllerRumble(g_pads[i], M16(ARG(1)), M16(ARG(1) + 2), 200);
+    if (i < 4 && g_pads[i].gc)
+        SDL_GameControllerRumble(g_pads[i].gc, M16(ARG(1)), M16(ARG(1) + 2), 200);
     RET(0, 2);
 }
 SHIM(XInputGetCapabilities) {
@@ -223,7 +296,7 @@ SHIM(XInputGetCapabilities) {
  * controller) always, plus any further SDL controllers. */
 int input_pad_count(void) {
     int n = 1;
-    while (n < 4 && g_pads[n]) n++;
+    while (n < 4 && pad_open(&g_pads[n])) n++;
     return n;
 }
 

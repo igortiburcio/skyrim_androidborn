@@ -63,6 +63,12 @@ void platform_init(void) {
     user32_set_screen(w, h);
     LOG("platform: window %dx%d", w, h);
     update_native_surface();
+#ifdef __ANDROID__
+    {
+        extern int gles_backend_attach_window(void *);
+        gles_backend_attach_window((void *)g_window);
+    }
+#endif
     load_key_script();
 }
 
@@ -75,6 +81,11 @@ static KeyEv g_script[256];
 static int g_nscript;
 static Uint8 g_keys[SDL_NUM_SCANCODES];
 static int g_padonly;  /* LB_PADONLY=1: scripted keys drive only the virtual XInput pad */
+static Uint8 g_hotstate[8];  /* touch hotkey buttons 1-8 */
+
+void platform_hotkey(int index, int down) {
+    if (index >= 0 && index < 8) g_hotstate[index] = down ? 1 : 0;
+}
 
 static void load_key_script(void) {
     const char *s = getenv("LB_KEYS");
@@ -253,10 +264,18 @@ int platform_shift_down(void) {
 const Uint8 *platform_keys(int *n) {
     int nk;
     const Uint8 *ks = SDL_GetKeyboardState(&nk);
-    if (!g_nscript || g_padonly) { if (n) *n = nk; return ks; }
+    int hot = 0;
+    for (int i = 0; i < 8; i++) if (g_hotstate[i]) hot = 1;
+    if ((!g_nscript || g_padonly) && !hot) { if (n) *n = nk; return ks; }
     memcpy(g_keys, ks, nk < SDL_NUM_SCANCODES ? nk : SDL_NUM_SCANCODES);
-    for (int i = 0; i < g_nscript; i++)
-        if (g_frames >= g_script[i].frame && g_frames < g_script[i].frame + g_script[i].len) g_keys[g_script[i].sc] = 1;
+    if (!g_padonly)
+        for (int i = 0; i < g_nscript; i++)
+            if (g_frames >= g_script[i].frame && g_frames < g_script[i].frame + g_script[i].len) g_keys[g_script[i].sc] = 1;
+    for (int i = 0; i < 8; i++)
+        if (g_hotstate[i]) {
+            SDL_Scancode sc = (SDL_Scancode)(SDL_SCANCODE_1 + i);
+            if (sc < SDL_NUM_SCANCODES) g_keys[sc] = 1;
+        }
     if (n) *n = SDL_NUM_SCANCODES;
     return g_keys;
 }
@@ -338,6 +357,7 @@ void platform_present_hook(void) {
     M8(0x12C3650) = 1;
 #endif
     if (g_frames % 300 == 0) LOG("frame %d", g_frames);
+    { extern void perf_hint_frame(void); perf_hint_frame(); }
     {   /* canary: the main thread's static TLS pointer (TEB slot 0 +0x2C) */
         static uint32_t last;
         uint32_t v = M32(GUEST_TEB_BASE + 0x2C);

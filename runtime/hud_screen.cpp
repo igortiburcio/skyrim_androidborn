@@ -36,6 +36,12 @@
 #endif
 
 extern "C" void dxvk_native_surface(void *hwnd, void *window, uint32_t width, uint32_t height);
+bool checkerboard_scale_viewport(IDirect3DDevice9 *d, const D3DVIEWPORT9 *in, D3DVIEWPORT9 *out);
+bool checkerboard_restore_viewport(IDirect3DDevice9 *d, D3DVIEWPORT9 *out);
+bool checkerboard_scale_scissor(IDirect3DDevice9 *d, const RECT *in, RECT *out);
+bool checkerboard_restore_scissor(IDirect3DDevice9 *d, RECT *out);
+unsigned checkerboard_scale_clear_rects(IDirect3DDevice9 *d, const D3DRECT *in, unsigned n,
+                                        D3DRECT *out, unsigned cap);
 
 namespace {
 const uint32_t IMENU_RENDER = 0x847000;
@@ -85,6 +91,8 @@ uint32_t g_rt_w, g_rt_h, g_k = 1;   // target size, scale over the back buffer
 uint32_t g_bb_w, g_bb_h;
 bool g_dirty;                   // second screen needs a new frame
 bool g_hud_moved;               // the HUD went to the second screen this frame
+bool g_ctx_activate = true;     // HUD ActivateButton_tf visible (touch contextual A)
+bool g_ctx_shout = true;        // HUD CompassShoutMeterHolder visible (touch contextual RB)
 
 // The second-screen pass in progress.
 bool g_pass, g_on_rt;
@@ -238,6 +246,21 @@ void invoke_num(CPU *c, uint32_t view, uint32_t name, double x) {
     gfx_call(c, view, GFX_INVOKE, 4, a);
 }
 
+void poll_context(CPU *c, uint32_t menu) {
+    uint32_t view = menu ? M32(menu + 8) : 0;
+    if (!view) return;
+    gfx_strings();
+    for (int i = 0; i < N_SECOND; i++) {
+        if (!strcmp(k_second_parts[i], "ActivateButton_tf")) {
+            int v = get_bool(c, view, g_str_vis[N_MAIN + i]);
+            if (v >= 0) g_ctx_activate = v != 0;
+        } else if (!strcmp(k_second_parts[i], "CompassShoutMeterHolder")) {
+            int v = get_bool(c, view, g_str_vis[N_MAIN + i]);
+            if (v >= 0) g_ctx_shout = v != 0;
+        }
+    }
+}
+
 // ---- a pass into one of our targets
 void pass_render(CPU *c, uint32_t menu, Target &t) {
     IDirect3DDevice9 *d = g_dev;
@@ -318,6 +341,7 @@ void render_hud(CPU *c, uint32_t menu) {
 // Menu render hook (thiscall, this = the menu).
 void hud_render(CPU *c) {
     uint32_t menu = c->r[1];
+    if (M32(menu) == VT_HUD) poll_context(c, menu);
     IDirect3DDevice9 *d = g_dev;
     IDirect3DSurface9 *rt = nullptr;
     bool ok = d && g_chain && SUCCEEDED(d->GetRenderTarget(0, &rt)) && ensure_targets(d, rt);
@@ -364,6 +388,7 @@ void B_IDirect3DDevice9_SetDepthStencilSurface(CPU *c) {
 }
 void B_IDirect3DDevice9_Clear(CPU *c) {
     auto *d = (IDirect3DDevice9 *)com_host(ARG(0));
+    if (gles_bridge_enabled()) gles_bridge_note("IDirect3DDevice9::Clear", c);
     uint32_t n = ARG(1);
     const D3DRECT *rects = (const D3DRECT *)GPTR(ARG(2));
     if (in_pass() && g_on_rt && n && rects) {
@@ -373,40 +398,53 @@ void B_IDirect3DDevice9_Clear(CPU *c) {
             r[i] = {rects[i].x1 * (LONG)g_k, rects[i].y1 * (LONG)g_k, rects[i].x2 * (LONG)g_k, rects[i].y2 * (LONG)g_k};
         RET((uint32_t)d->Clear(n, r, ARG(3), ARG(4), ARGF(5), ARG(6)), 7);
     }
+    if (n && rects) {
+        D3DRECT r[32];
+        unsigned k = checkerboard_scale_clear_rects(d, rects, n, r, 32);
+        if (k) RET((uint32_t)d->Clear(k, r, ARG(3), ARG(4), ARGF(5), ARG(6)), 7);
+    }
     RET((uint32_t)d->Clear(n, rects, ARG(3), ARG(4), ARGF(5), ARG(6)), 7);
 }
 void B_IDirect3DDevice9_SetViewport(CPU *c) {
     auto *d = (IDirect3DDevice9 *)com_host(ARG(0));
     auto *v = (const D3DVIEWPORT9 *)GPTR(ARG(1));
+    if (gles_bridge_enabled()) gles_bridge_note("IDirect3DDevice9::SetViewport", c);
     if (in_pass() && g_on_rt && v) {
         g_guest_vp = *v;
         D3DVIEWPORT9 s = *v;
         scale_vp(&s);
         RET((uint32_t)d->SetViewport(&s), 2);
     }
+    D3DVIEWPORT9 scaled;
+    if (checkerboard_scale_viewport(d, v, &scaled)) RET((uint32_t)d->SetViewport(&scaled), 2);
     RET((uint32_t)d->SetViewport(v), 2);
 }
 void B_IDirect3DDevice9_GetViewport(CPU *c) {
     auto *d = (IDirect3DDevice9 *)com_host(ARG(0));
     auto *v = (D3DVIEWPORT9 *)GPTR(ARG(1));
     if (in_pass() && g_on_rt && v) { *v = g_guest_vp; RET(0, 2); }
+    if (checkerboard_restore_viewport(d, v)) RET(0, 2);
     RET((uint32_t)d->GetViewport(v), 2);
 }
 void B_IDirect3DDevice9_SetScissorRect(CPU *c) {
     auto *d = (IDirect3DDevice9 *)com_host(ARG(0));
     auto *r = (const RECT *)GPTR(ARG(1));
+    if (gles_bridge_enabled()) gles_bridge_note("IDirect3DDevice9::SetScissorRect", c);
     if (in_pass() && g_on_rt && r) {
         g_guest_sc = *r;
         RECT s = *r;
         scale_rect(&s);
         RET((uint32_t)d->SetScissorRect(&s), 2);
     }
+    RECT scaled;
+    if (checkerboard_scale_scissor(d, r, &scaled)) RET((uint32_t)d->SetScissorRect(&scaled), 2);
     RET((uint32_t)d->SetScissorRect(r), 2);
 }
 void B_IDirect3DDevice9_GetScissorRect(CPU *c) {
     auto *d = (IDirect3DDevice9 *)com_host(ARG(0));
     auto *r = (RECT *)GPTR(ARG(1));
     if (in_pass() && g_on_rt && r) { *r = g_guest_sc; RET(0, 2); }
+    if (checkerboard_restore_scissor(d, r)) RET(0, 2);
     RET((uint32_t)d->GetScissorRect(r), 2);
 }
 
@@ -436,6 +474,8 @@ void hud_screen_reset(void) {
 
 // The crosshair stays on the main screen now (drawn by the HUD movie).
 extern "C" int hud_screen_crosshair(void) { return 0; }
+extern "C" int hud_screen_activate_visible(void) { return g_ctx_activate ? 1 : 0; }
+extern "C" int hud_screen_shout_visible(void) { return g_ctx_shout ? 1 : 0; }
 
 // Called just before the main Present.
 void hud_screen_present(IDirect3DDevice9 *d) {

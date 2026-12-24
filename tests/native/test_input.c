@@ -66,6 +66,19 @@ TEST(nintendo_swap_only_swaps_the_face_buttons) {
     CHECK_INT(rt_pad_nintendo(0xF3FF), 0xF3FF);  /* everything at once */
 }
 
+TEST(axis_invert_is_centred_and_saturates) {
+    CHECK_INT(rt_axis_invert(0), 0);
+    CHECK_INT(rt_axis_invert(32767), -32767);
+    CHECK_INT(rt_axis_invert(-32768), 32767);
+    CHECK_INT(rt_axis_invert(-20000), 20000);
+}
+
+TEST(raw_trigger_maps_full_range) {
+    CHECK_INT(rt_trigger_u8(-32768), 0);
+    CHECK_INT(rt_trigger_u8(0), 127);
+    CHECK_INT(rt_trigger_u8(32767), 255);
+}
+
 TEST(packet_is_new_when_anything_readable_changed) {
     RTPadState a = {0}, b = {0};
     CHECK(rt_pad_same(&a, &b));
@@ -86,6 +99,8 @@ int main(void) {
     RUN(merge_keeps_the_two_sticks_independent);
     RUN(merge_ignores_an_idle_pad);
     RUN(nintendo_swap_only_swaps_the_face_buttons);
+    RUN(axis_invert_is_centred_and_saturates);
+    RUN(raw_trigger_maps_full_range);
     RUN(packet_is_new_when_anything_readable_changed);
     return th_report("test_input");
 }

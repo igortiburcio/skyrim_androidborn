@@ -69,6 +69,24 @@ public final class LauncherSettings implements PluginSettings {
         setOption("aspectShown", value);
     }
 
+    /** The options written to the game files on the last Play (one line). */
+    public String lastChoices() {
+        return prefs.getString("lastChoices", "");
+    }
+
+    public void lastChoices(String encoded) {
+        prefs.edit().putString("lastChoices", encoded == null ? "" : encoded).apply();
+    }
+
+    /** Set when "Reapply preset" was pressed and the next Play should write it all. */
+    public boolean reapplyPreset() {
+        return prefs.getBoolean("reapplyPreset", false);
+    }
+
+    public void reapplyPreset(boolean on) {
+        prefs.edit().putBoolean("reapplyPreset", on).apply();
+    }
+
     /* ---- plugins ---- */
 
     public List<String> pluginOrder() {

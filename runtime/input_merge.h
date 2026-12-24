@@ -43,6 +43,19 @@ static inline void rt_pad_merge(RTPadState *acc, const RTPadState *one) {
     }
 }
 
+/* Inverts an SDL Y axis for XInput without overflowing at INT16_MIN. */
+static inline int16_t rt_axis_invert(int16_t v) {
+    return v == (int16_t)-32768 ? (int16_t)32767 : (int16_t)-v;
+}
+
+/* Maps a raw SDL trigger axis (-32768 at rest, 32767 pressed) to 0..255. */
+static inline uint8_t rt_trigger_u8(int16_t v) {
+    int n = ((int)v + 32768) / 257;
+    if (n < 0) n = 0;
+    if (n > 255) n = 255;
+    return (uint8_t)n;
+}
+
 /* True when two reports carry the same state (a new packet is only needed
  * when something the game can read actually changed). */
 static inline int rt_pad_same(const RTPadState *a, const RTPadState *b) {

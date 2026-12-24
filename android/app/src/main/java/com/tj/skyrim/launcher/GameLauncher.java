@@ -21,9 +21,10 @@ public final class GameLauncher {
         Intent intent = new Intent();
         intent.setClassName("com.tj.skyrim", "com.tj.skyrim.SkyrimActivity");
         intent.putExtra("game", plan.folder);
-        intent.putExtra("ui_fps", plan.choices.showFps ? 1 : 0);
+        intent.putExtra("ui_fps", plan.choices.showFps ? (plan.choices.fpsFull ? 2 : 1) : 0);
         intent.putExtra("ui_touch", plan.choices.touchControls ? 1 : 0);
         intent.putExtra("sustained", plan.choices.sustainedPerformance ? 1 : 0);
+        intent.putExtra("fps_cap", plan.choices.frameCap);
         if (plan.driver != null) {
             /* libadrenotools can only dlopen from app-private storage: copy
              * the installed driver there and pass that path. */

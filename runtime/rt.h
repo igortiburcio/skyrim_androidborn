@@ -7,6 +7,10 @@
 #include <stdbool.h>
 #include <pthread.h>
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 /* ---- guest memory layout ---- */
 #define GUEST_IMAGE_BASE   0x00400000u
 #define GUEST_STACK_BASE   0x10000000u  /* stacks grow down from here + size */
@@ -93,3 +97,7 @@ void face_rebuild_tick(void);
 void console_cmd_tick(void);
 
 void rt_init_shims(void);
+
+#ifdef __cplusplus
+}
+#endif

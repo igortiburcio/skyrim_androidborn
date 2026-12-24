@@ -19,7 +19,9 @@ import android.widget.Button;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.TextView;
+import com.tj.skyrim.launcher.AdvancedSection;
 import com.tj.skyrim.launcher.BackdropView;
+import com.tj.skyrim.launcher.BsaConvert;
 import com.tj.skyrim.launcher.Compatibility;
 import com.tj.skyrim.launcher.CrashReport;
 import com.tj.skyrim.launcher.DisplayModes;
@@ -32,9 +34,12 @@ import com.tj.skyrim.launcher.GameConfigWriter;
 import com.tj.skyrim.launcher.GameDataRemoval;
 import com.tj.skyrim.launcher.GameFilesSection;
 import com.tj.skyrim.launcher.GameLauncher;
+import com.tj.skyrim.launcher.InputSection;
 import com.tj.skyrim.launcher.GamepadController;
 import com.tj.skyrim.launcher.GamepadController.Host;
 import com.tj.skyrim.launcher.LaunchPlan;
+import com.tj.skyrim.launcher.LanguageFiles;
+import com.tj.skyrim.launcher.LauncherChoices;
 import com.tj.skyrim.launcher.LauncherSettings;
 import com.tj.skyrim.launcher.LogExporter;
 import com.tj.skyrim.launcher.LauncherWindow;
@@ -44,6 +49,7 @@ import com.tj.skyrim.launcher.PluginsSection;
 import com.tj.skyrim.launcher.SteamDownloadState;
 import com.tj.skyrim.launcher.StorageAccess;
 import com.tj.skyrim.launcher.SupportSection;
+import com.tj.skyrim.launcher.TouchLayoutEditor;
 import com.tj.skyrim.launcher.UpdateChecker;
 import com.tj.skyrim.launcher.UpdateDownloader;
 import com.tj.skyrim.launcher.UpdatePanel;
@@ -88,6 +94,8 @@ public class LauncherActivity extends Activity
     private PluginsSection pluginsSection;
     private DriverSection driverSection;
     private OptionsSection optionsSection;
+    private InputSection inputSection;
+    private AdvancedSection advancedSection;
     private SupportSection supportSection;
     private LauncherWindow window;
     private List<LauncherWindow.Content> gameFilesTabs;
@@ -139,6 +147,8 @@ public class LauncherActivity extends Activity
         pluginsSection = new PluginsSection(widgets, new PluginRegistry(settings));
         driverSection = new DriverSection(widgets, new DriverRegistry(settings), this);
         optionsSection = new OptionsSection(widgets, settings, modes);
+        inputSection = new InputSection(widgets, settings, () -> TouchLayoutEditor.show(this, settings));
+        advancedSection = new AdvancedSection(widgets, settings);
         supportSection = new SupportSection(widgets, new SupportSection.Listener() {
             @Override public void onExportLogsRequested() { exportLogs(); }
 
@@ -146,7 +156,8 @@ public class LauncherActivity extends Activity
         });
         updateDownloader = new UpdateDownloader(this);
         gameFilesTabs = Arrays.asList(gameFiles);
-        settingsTabs = Arrays.asList(optionsSection, driverSection, pluginsSection, supportSection);
+        settingsTabs = Arrays.asList(optionsSection, inputSection, advancedSection,
+                driverSection, pluginsSection, supportSection);
 
         ViewGroup root = buildScreen();
         setContentView(root);
@@ -210,6 +221,8 @@ public class LauncherActivity extends Activity
         gamepad.pause();
         pluginsSection.persist();
         optionsSection.persist();
+        inputSection.persist();
+        advancedSection.persist();
         stopUpdatePolling();
     }
 
@@ -294,6 +307,8 @@ public class LauncherActivity extends Activity
         menuGroup.setDescendantFocusability(ViewGroup.FOCUS_BEFORE_DESCENDANTS);
         updatePanel.setFocusable(true);
         optionsSection.persist();
+        inputSection.persist();
+        advancedSection.persist();
         pluginsSection.persist();
         Button menu = windowOpener;
         windowOpener = null;
@@ -449,18 +464,60 @@ public class LauncherActivity extends Activity
             showCompatProblem(compatProblem);
             return;
         }
-        if (!driverHintShown && Compatibility.needsCustomDriver(this, settings)) {
-            driverHintShown = true;
-            showDriverHint();
-            return;
-        }
         if (!storage.granted()) {
             pendingPlay = true;
             storage.request();
             return;
         }
+        if (!checkLanguageFiles()) return;
+        if (!driverHintShown && Compatibility.needsCustomDriver(this, settings)) {
+            driverHintShown = true;
+            showDriverHint();
+            return;
+        }
 
         startGame();
+    }
+
+    /**
+     * A language whose text files are missing closes the game while it loads;
+     * check them before starting and offer English when its files are there.
+     */
+    private boolean checkLanguageFiles() {
+        String folder = settings.folder();
+        if (folder == null) return true;
+        int language = optionsSection.selectedLanguage();
+        List<String> missing = LanguageFiles.missing(new File(folder), language);
+        if (missing.isEmpty()) return true;
+        showLanguageProblem(new File(folder), missing, language);
+        return false;
+    }
+
+    private void showLanguageProblem(File folder, List<String> missing, int language) {
+        if (isFinishing()) return;
+        StringBuilder message = new StringBuilder(
+                "The selected game language is missing these files:\n");
+        for (int i = 0; i < missing.size() && i < 12; i++)
+            message.append("  ").append(missing.get(i)).append('\n');
+        if (missing.size() > 12)
+            message.append("  ... and ").append(missing.size() - 12).append(" more\n");
+        message.append("\nChoose another Language in Graphics, or restore the missing files.");
+        boolean englishOK = language != 0
+                && LanguageFiles.missing(folder, 0).isEmpty();
+        AlertDialog.Builder b = new AlertDialog.Builder(this)
+                .setTitle("Language files missing")
+                .setMessage(message.toString());
+        if (englishOK) {
+            b.setPositiveButton("Use English", (d, w) -> {
+                optionsSection.setLanguage(0);
+                optionsSection.persist();
+                play();
+            });
+            b.setNegativeButton("Cancel", null);
+        } else {
+            b.setPositiveButton("OK", null);
+        }
+        b.show();
     }
 
     /** Shows the device problem; the launcher stays usable unless blocking. */
@@ -495,10 +552,22 @@ public class LauncherActivity extends Activity
     private void startGame() {
         try {
             optionsSection.persist();
+            inputSection.persist();
+            advancedSection.persist();
             pluginsSection.persist();
+            try {
+                int converted = BsaConvert.convertFolder(settings.folder());
+                if (converted > 0)
+                    android.util.Log.i("SkyrimLauncher", "converted " + converted + " SE BSA archive(s)");
+            } catch (Throwable t) {
+                android.util.Log.w("SkyrimLauncher", "BSA conversion skipped: " + t);
+            }
             LaunchPlan plan = new LaunchPlan(settings.folder(), optionsSection.choices(),
                     pluginsSection.snapshot(), driverSection.selectedDriver());
-            configWriter.write(plan);
+            LauncherChoices previous = LauncherChoices.decode(settings.lastChoices());
+            configWriter.write(plan, previous, optionsSection.reapplyPresetRequested());
+            settings.lastChoices(plan.choices.encode());
+            optionsSection.clearReapplyPreset();
             android.util.Log.i("SkyrimLauncher", "play: game=" + settings.folder()
                     + " driver=" + (driverSection.selectedDriver() != null ? "custom" : "system"));
             GameLauncher.start(this, plan);

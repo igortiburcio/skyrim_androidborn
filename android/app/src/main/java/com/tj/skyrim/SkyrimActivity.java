@@ -19,6 +19,7 @@ import android.view.WindowInsets;
 import android.view.WindowInsetsController;
 import android.view.WindowManager;
 import com.tj.skyrim.launcher.CrashReport;
+import com.tj.skyrim.launcher.EarlyLog;
 import java.io.File;
 import java.io.FileWriter;
 import java.util.Date;
@@ -40,12 +41,15 @@ public class SkyrimActivity extends SDLActivity {
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
+        EarlyLog.start(this, getIntent().getStringExtra("game"));
+        EarlyLog.log("SkyrimActivity: loading native libraries");
         CrashReport.install(this);
         saveLastExit();
         setDriverEnv();
         setupEnv();
         windowTweaks();
         super.onCreate(savedInstanceState);
+        EarlyLog.log("SkyrimActivity: native activity created");
         if (BuildConfig.DUAL) startHudScreen();
     }
 
@@ -75,9 +79,16 @@ public class SkyrimActivity extends SDLActivity {
      * and leaves the rest of the file alone. */
     private void setupEnv() {
         try {
-            /* the launcher's "Show FPS counter" toggle: DXVK's HUD draws it */
-            if (getIntent().getIntExtra("ui_fps", 0) == 1)
-                Os.setenv("DXVK_HUD", "fps", true);
+            /* FPS counter: 1 = frame rate, 2 = frame rate plus CPU/GPU/RAM */
+            int fpsMode = getIntent().getIntExtra("ui_fps", 0);
+            if (fpsMode >= 2) Os.setenv("DXVK_HUD", "fps,frametimes,memory,gpuload", true);
+            else if (fpsMode == 1) Os.setenv("DXVK_HUD", "fps", true);
+            /* The game's performance hint follows the chosen frame cap. */
+            int cap = getIntent().getIntExtra("fps_cap", 0);
+            if (cap > 0) {
+                long nanos = 1000000000L / cap;
+                Os.setenv("LB_FPS_TARGET_NS", Long.toString(nanos), true);
+            }
             String game = getIntent().getStringExtra("game");
             if (game == null) return;
             File dxvk = new File(game, "port/dxvk.conf");

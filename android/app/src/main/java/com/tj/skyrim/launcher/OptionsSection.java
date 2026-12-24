@@ -2,6 +2,7 @@ package com.tj.skyrim.launcher;
 
 import android.view.View;
 import android.widget.LinearLayout;
+import android.widget.TextView;
 import java.util.LinkedHashMap;
 import java.util.Map;
 
@@ -22,7 +23,7 @@ public final class OptionsSection implements LauncherWindow.Content {
     private static final String[] RADIAL_BLUR = {"Low", "Medium", "High"};
     private static final String[] OBJECT_FADE = {"Short", "Medium", "Far", "Very far"};
     private static final String[] FRAME_CAP = {"Off", "30 fps", "60 fps", "120 fps"};
-    private static final String[] CAMERA_MODES = {"Joystick", "Touch drag"};
+    private static final String[] FPS_MODES = {"Off", "Frame rate", "Full (CPU/GPU/RAM)"};
     private static final String[] LANGUAGES =
             {"English", "French", "German", "Italian", "Spanish", "Polish", "Russian", "Japanese"};
     private static final int[] FRAME_CAP_FPS = {0, 30, 60, 120};
@@ -41,6 +42,7 @@ public final class OptionsSection implements LauncherWindow.Content {
     private final DisplayModes modes;
 
     private final Map<String, SelectRow> rows = new LinkedHashMap<>();
+    private TextView reapplyStatus;
 
     public OptionsSection(Widgets widgets, LauncherSettings settings, DisplayModes modes) {
         this.widgets = widgets;
@@ -80,13 +82,48 @@ public final class OptionsSection implements LauncherWindow.Content {
         toggle(pane, "teofis", "Disable post-processing (TEOFIS)", false);
         toggle(pane, "async", "Asynchronous rendering", true);
         toggle(pane, "sustained", "Sustained performance mode", false);
-        toggle(pane, "fps", "Show FPS counter", false);
-        toggle(pane, "touch", "Touch controls", true);
-        stepper(pane, "camera", "Camera control", CAMERA_MODES,
-                settings.option("camera", 1), null);
-        toggle(pane, "nintendo", "Nintendo button layout (A/B, X/Y swapped)", false);
+        stepper(pane, "fpsmode", "FPS counter", FPS_MODES,
+                settings.option("fpsmode", settings.flag("fps", false) ? 1 : 0), null);
+
+        reapplyStatus = widgets.text(pane, "", 12, false);
+        reapplyStatus.setTextColor(widgets.hintColor());
+        widgets.actionButton(pane, "Reapply preset", v -> {
+            settings.reapplyPreset(true);
+            updateReapplyStatus();
+        });
+        updateReapplyStatus();
 
         settings.aspectShown(aspect.selected());
+    }
+
+    /** Reapply status line; empty when nothing is pending. */
+    private void updateReapplyStatus() {
+        if (reapplyStatus == null) return;
+        reapplyStatus.setText(settings.reapplyPreset()
+                ? "Next Play writes the whole preset again."
+                : "");
+    }
+
+    /** True when the player asked to write the whole preset on the next Play. */
+    public boolean reapplyPresetRequested() {
+        return settings.reapplyPreset();
+    }
+
+    public void clearReapplyPreset() {
+        settings.reapplyPreset(false);
+        updateReapplyStatus();
+    }
+
+    /** The selected game language index. */
+    public int selectedLanguage() {
+        return value("lang", 0);
+    }
+
+    /** Chooses another language row (used by the "Use English" fallback). */
+    public void setLanguage(int index) {
+        SelectRow row = rows.get("lang");
+        if (row != null) row.select(index);
+        settings.setOption("lang", index);
     }
 
     @Override
@@ -109,6 +146,7 @@ public final class OptionsSection implements LauncherWindow.Content {
     public LauncherChoices choices() {
         int aspect = value("aspect", 0);
         int[] mode = modes.list(aspect)[value("res", modes.defaultIndex(aspect))];
+        int fpsMode = value("fpsmode", settings.flag("fps", false) ? 1 : 0);
         return new LauncherChoices(
                 value("preset", 1), aspect, mode[0], mode[1],
                 value("aa", 0), value("aniso", 0),
@@ -121,8 +159,27 @@ public final class OptionsSection implements LauncherWindow.Content {
                 flag("dof", true), flag("noshadows", false),
                 flag("teofis", false), flag("trees", false),
                 flag("async", true), flag("sustained", false),
-                flag("fps", false),
-                flag("touch", true), flag("nintendo", false), value("camera", 1));
+                fpsMode != 0,
+                settings.flag("touch", true), settings.flag("nintendo", false),
+                settings.option("camera", 1),
+                settings.option("cpu", 0),
+                fpsMode == 2,
+                settings.flag("touchlabels", true),
+                settings.flag("touchcolors", true),
+                settings.option("camsens", 1),
+                settings.flag("grassoff", false),
+                settings.option("particles", 1),
+                settings.flag("shortdist", false),
+                settings.flag("shortlight", false),
+                settings.flag("bilinear", false),
+                settings.flag("devicelock", false),
+                settings.option("audioout", 0),
+                settings.flag("skse", false),
+                settings.flag("hotkeys", false),
+                settings.option("framegen", 0),
+                settings.flag("contextual", false),
+                settings.flag("checkerboard", false),
+                settings.option("renderer", 0));
     }
 
     /* Row value, or the saved setting when the row was never built. */

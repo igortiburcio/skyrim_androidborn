@@ -124,10 +124,12 @@ public class GameConfigWriterTest {
         File game = tmp.newFolder("game");
 
         write(game, new Choices().build());
-        assertEquals("1 0 0\n", Fs.readText(new File(game, "port/save/touch.cfg")));
+        assertEquals("1 0 0 1 1 1 0 0\n", Fs.readText(new File(game, "port/save/touch.cfg")));
 
-        write(game, new Choices().touchControls(false).nintendoLayout(true).cameraMode(1).build());
-        assertEquals("0 1 1\n", Fs.readText(new File(game, "port/save/touch.cfg")));
+        write(game, new Choices().touchControls(false).nintendoLayout(true).cameraMode(1)
+                .touchLabels(false).touchColored(false).cameraSensitivity(2)
+                .touchHotkeys(true).touchContextual(true).build());
+        assertEquals("0 1 1 0 0 2 1 1\n", Fs.readText(new File(game, "port/save/touch.cfg")));
     }
 
     @Test
@@ -253,11 +255,187 @@ public class GameConfigWriterTest {
         assertEquals("Skyrim.esm\nMod.esp\n", Fs.readText(new File(dir, "Plugins.txt")));
     }
 
+    @Test
+    public void manualEditsSurviveWhenTheLauncherSettingDidNotChange() throws Exception {
+        File game = tmp.newFolder("game");
+        LauncherChoices choices = new Choices().build();
+        write(game, choices);
+        File prefs = prefs(game);
+        String edited = Fs.readText(prefs).replace("iSize W=1920", "iSize W=1600")
+                .replace("bFXAAEnabled=0", "bFXAAEnabled=1")
+                + "[Display]\nManual=keep\n";
+        writeText(prefs, edited);
+        String before = Fs.readText(prefs);
+
+        write(game, choices, choices, false);
+
+        assertEquals(before, Fs.readText(prefs));
+        assertEquals("1600", iniValue(prefs, "Display", "iSize W"));
+        assertEquals("keep", iniValue(prefs, "Display", "Manual"));
+    }
+
+    @Test
+    public void onlyTheChangedOptionIsWritten() throws Exception {
+        File game = tmp.newFolder("game");
+        LauncherChoices before = new Choices().build();
+        write(game, before);
+        File prefs = prefs(game);
+        String edited = Fs.readText(prefs).replace("iSize W=1920", "iSize W=1600")
+                + "[Display]\nCustom=keep\n";
+        writeText(prefs, edited);
+
+        LauncherChoices after = new Choices().antialiasing(2).build();
+        write(game, after, before, false);
+
+        assertEquals("4", iniValue(prefs, "Display", "iMultiSample"));
+        assertEquals("1600", iniValue(prefs, "Display", "iSize W"));
+        assertEquals("keep", iniValue(prefs, "Display", "Custom"));
+    }
+
+    @Test
+    public void reapplyPresetWritesTheWholePresetAgain() throws Exception {
+        File game = tmp.newFolder("game");
+        LauncherChoices choices = new Choices().build();
+        write(game, choices);
+        File prefs = prefs(game);
+        writeText(prefs, Fs.readText(prefs).replace("iSize W=1920", "iSize W=1600")
+                + "[Display]\nCustom=keep\n");
+
+        write(game, choices, choices, true);
+
+        assertEquals("1920", iniValue(prefs, "Display", "iSize W"));
+        assertEquals("keep", iniValue(prefs, "Display", "Custom"));
+    }
+
+    @Test
+    public void advancedSpeedUpsWriteTheirSettingsAndSwitches() throws Exception {
+        File game = tmp.newFolder("game");
+        write(game, new Choices().disableGrass(true).particleQuality(0)
+                .shortDistances(true).shortLightFade(true).bilinear(true)
+                .deviceLock(true).build());
+
+        File save = new File(game, "port/save");
+        assertTrue(new File(save, "bilinear.txt").isFile());
+        assertTrue(new File(save, "devicelock.txt").isFile());
+        File prefs = prefs(game);
+        assertEquals("0", iniValue(prefs, "Particles", "iMaxParticles"));
+        assertEquals("512.0000", iniValue(prefs, "Display", "fMeshLODLevel2FadeTreeDistance"));
+        assertEquals("300.0000", iniValue(prefs, "Display", "fLightLODStartFade"));
+        File ini = skyrimIni(game);
+        assertEquals("0", iniValue(ini, "Grass", "bAllowCreateGrass"));
+        assertEquals("6000.0000", iniValue(ini, "TerrainManager", "fTreeLoadDistance"));
+    }
+
+    @Test
+    public void checkerboardAndRendererSwitchesAreWritten() throws Exception {
+        File game = tmp.newFolder("game");
+        File save = new File(game, "port/save");
+        LauncherChoices on = new Choices().checkerboard(true).renderer(1).build();
+        write(game, on);
+        assertTrue(new File(save, "checkerboard.txt").isFile());
+        assertEquals("gles\n", Fs.readText(new File(save, "renderer.txt")));
+        LauncherChoices off = new Choices().checkerboard(false).renderer(0).build();
+        write(game, off, on, false);
+        assertFalse(new File(save, "checkerboard.txt").exists());
+        assertEquals("dxvk\n", Fs.readText(new File(save, "renderer.txt")));
+    }
+
+    @Test
+    public void frameGenerationChoiceIsWrittenForTheRuntime() throws Exception {
+        File game = tmp.newFolder("game");
+        write(game, new Choices().frameGen(1).build());
+        assertEquals("2\n", Fs.readText(new File(game, "port/save/framegen.txt")));
+        write(game, new Choices().frameGen(2).build());
+        assertEquals("3\n", Fs.readText(new File(game, "port/save/framegen.txt")));
+        write(game, new Choices().frameGen(3).build());
+        assertEquals("4\n", Fs.readText(new File(game, "port/save/framegen.txt")));
+        write(game, new Choices().frameGen(4).build());
+        assertEquals("5\n", Fs.readText(new File(game, "port/save/framegen.txt")));
+        write(game, new Choices().frameGen(0).build());
+        assertEquals("0\n", Fs.readText(new File(game, "port/save/framegen.txt")));
+    }
+
+    @Test
+    public void skseSwitchFollowsTheAdvancedOption() throws Exception {
+        File game = tmp.newFolder("game");
+        File save = new File(game, "port/save");
+        LauncherChoices on = new Choices().skseEnable(true).build();
+        write(game, on);
+        assertTrue(new File(save, "skse.txt").isFile());
+        LauncherChoices off = new Choices().skseEnable(false).build();
+        write(game, off, on, false);
+        assertFalse(new File(save, "skse.txt").exists());
+    }
+
+    @Test
+    public void audioDriverChoiceIsWrittenForTheRuntime() throws Exception {
+        File game = tmp.newFolder("game");
+        write(game, new Choices().audioDriver(1).build());
+        assertEquals("openslES\n", Fs.readText(new File(game, "port/save/audio_driver.txt")));
+        write(game, new Choices().audioDriver(2).build());
+        assertEquals("AAudio\n", Fs.readText(new File(game, "port/save/audio_driver.txt")));
+        write(game, new Choices().audioDriver(0).build());
+        assertEquals("default\n", Fs.readText(new File(game, "port/save/audio_driver.txt")));
+    }
+
+    @Test
+    public void turningOffGrassRestoresItAndRemovesTheSwitch() throws Exception {
+        File game = tmp.newFolder("game");
+        LauncherChoices on = new Choices().disableGrass(true).bilinear(true)
+                .particleQuality(0).build();
+        write(game, on);
+        LauncherChoices off = new Choices().disableGrass(false).bilinear(false)
+                .particleQuality(2).build();
+        write(game, off, on, false);
+
+        File ini = skyrimIni(game);
+        assertEquals("1", iniValue(ini, "Grass", "bAllowCreateGrass"));
+        assertEquals("1", iniValue(ini, "Grass", "bAllowLoadGrass"));
+        assertEquals("1", iniValue(ini, "Grass", "bDrawShaderGrass"));
+        assertEquals("250", iniValue(prefs(game), "Particles", "iMaxParticles"));
+        assertFalse(new File(game, "port/save/bilinear.txt").exists());
+    }
+
+    @Test
+    public void cpuCoresChoiceWritesTheRuntimeSwitches() throws Exception {
+        File game = tmp.newFolder("game");
+        File save = new File(game, "port/save");
+        LauncherChoices one = new Choices().cpuCores(3).build();
+        write(game, one);
+        assertTrue(new File(save, "singlecore.txt").isFile());
+        assertFalse(new File(save, "allcores.txt").exists());
+        assertFalse(new File(save, "fastcores.txt").exists());
+
+        LauncherChoices all = new Choices().cpuCores(1).build();
+        write(game, all, one, false);
+        assertFalse(new File(save, "singlecore.txt").exists());
+        assertTrue(new File(save, "allcores.txt").isFile());
+        assertFalse(new File(save, "fastcores.txt").exists());
+
+        LauncherChoices fast = new Choices().cpuCores(2).build();
+        write(game, fast, all, false);
+        assertFalse(new File(save, "allcores.txt").exists());
+        assertTrue(new File(save, "fastcores.txt").isFile());
+
+        LauncherChoices auto = new Choices().cpuCores(0).build();
+        write(game, auto, fast, false);
+        assertFalse(new File(save, "fastcores.txt").exists());
+        assertFalse(new File(save, "allcores.txt").exists());
+        assertFalse(new File(save, "singlecore.txt").exists());
+    }
+
     /* ------------------------------------------------------------------ */
 
     private void write(File game, LauncherChoices choices) throws Exception {
         new GameConfigWriter(new DisplayModes(2400, 1080))
                 .write(new LaunchPlan(game.getPath(), choices, new ArrayList<Plugin>(), null));
+    }
+
+    private void write(File game, LauncherChoices choices, LauncherChoices previous,
+                       boolean reapply) throws Exception {
+        new GameConfigWriter(new DisplayModes(2400, 1080))
+                .write(new LaunchPlan(game.getPath(), choices, new ArrayList<Plugin>(), null),
+                        previous, reapply);
     }
 
     private static File prefs(File game) {
@@ -314,7 +492,16 @@ public class GameConfigWriterTest {
         boolean teofis = false, disableTreeAnimations = false, asyncRendering = false;
         boolean sustainedPerformance = false, showFps = false;
         boolean touchControls = true, nintendoLayout = false;
-        int cameraMode = 0;
+        int cameraMode = 0, cpuCores = 0;
+        boolean fpsFull = false, touchLabels = true, touchColored = true;
+        int cameraSensitivity = 1;
+        boolean disableGrass = false, shortDistances = false, shortLightFade = false;
+        boolean bilinear = false, deviceLock = false;
+        int particleQuality = 1, audioDriver = 0;
+        boolean skseEnable = false, touchHotkeys = false, touchContextual = false;
+        boolean checkerboard = false;
+        int renderer = 0;
+        int frameGen = 0;
 
         Choices preset(int v) { preset = v; return this; }
         Choices aspect(int v) { aspect = v; return this; }
@@ -341,6 +528,23 @@ public class GameConfigWriterTest {
         Choices touchControls(boolean v) { touchControls = v; return this; }
         Choices nintendoLayout(boolean v) { nintendoLayout = v; return this; }
         Choices cameraMode(int v) { cameraMode = v; return this; }
+        Choices cpuCores(int v) { cpuCores = v; return this; }
+        Choices touchLabels(boolean v) { touchLabels = v; return this; }
+        Choices touchColored(boolean v) { touchColored = v; return this; }
+        Choices cameraSensitivity(int v) { cameraSensitivity = v; return this; }
+        Choices disableGrass(boolean v) { disableGrass = v; return this; }
+        Choices particleQuality(int v) { particleQuality = v; return this; }
+        Choices shortDistances(boolean v) { shortDistances = v; return this; }
+        Choices shortLightFade(boolean v) { shortLightFade = v; return this; }
+        Choices bilinear(boolean v) { bilinear = v; return this; }
+        Choices deviceLock(boolean v) { deviceLock = v; return this; }
+        Choices audioDriver(int v) { audioDriver = v; return this; }
+        Choices skseEnable(boolean v) { skseEnable = v; return this; }
+        Choices touchHotkeys(boolean v) { touchHotkeys = v; return this; }
+        Choices touchContextual(boolean v) { touchContextual = v; return this; }
+        Choices checkerboard(boolean v) { checkerboard = v; return this; }
+        Choices renderer(int v) { renderer = v; return this; }
+        Choices frameGen(int v) { frameGen = v; return this; }
 
         LauncherChoices build() {
             return new LauncherChoices(
@@ -350,7 +554,10 @@ public class GameConfigWriterTest {
                     fxaa, vsync, depthOfField, disableShadows,
                     teofis, disableTreeAnimations, asyncRendering,
                     sustainedPerformance, showFps, touchControls, nintendoLayout,
-                    cameraMode);
+                    cameraMode, cpuCores, fpsFull, touchLabels, touchColored,
+                    cameraSensitivity, disableGrass, particleQuality, shortDistances,
+                    shortLightFade, bilinear, deviceLock, audioDriver, skseEnable,
+                    touchHotkeys, frameGen, touchContextual, checkerboard, renderer);
         }
     }
 }

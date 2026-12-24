@@ -11,7 +11,7 @@ import java.util.List;
 import java.util.Map;
 
 /**
- * Writes everything the 0.30 runtime reads before the game starts:
+ * Writes everything the runtime reads before the game starts:
  * <ul>
  *   <li>SkyrimPrefs.ini (graphics, from the chosen preset file plus the
  *       individual options),</li>
@@ -20,6 +20,10 @@ import java.util.Map;
  *   <li>display.cfg and touch.cfg,</li>
  *   <li>port/dxvk.conf (the frame rate cap).</li>
  * </ul>
+ *
+ * <p>When the previous launch's options are known, only the settings that
+ * changed are written to the INIs, so edits the player made by hand survive.
+ * A new preset or "Reapply preset" writes the whole preset again.
  */
 public final class GameConfigWriter {
 
@@ -47,7 +51,8 @@ public final class GameConfigWriter {
     private static final String INTERIOR_SHADOW_DISTANCE = "3000.0000";
     private static final int[] DECAL_COUNT = {0, 100, 250, 1000};
     private static final String[] FADE_MULT = {"2.5", "4.5", "6.5", "9.0"};
-    private static final String[] LANG_CODES =
+    private static final int[] PARTICLE_COUNT = {0, 100, 250, 500};
+    static final String[] LANG_CODES =
             {"ENGLISH", "FRENCH", "GERMAN", "ITALIAN", "SPANISH", "POLISH", "RUSSIAN", "JAPANESE"};
 
     private final DisplayModes modes;
@@ -56,105 +61,174 @@ public final class GameConfigWriter {
         this.modes = modes;
     }
 
-    /** Writes the plan's files; throws on the first failure. */
+    /** Writes every managed key; used for a fresh game folder. */
     public void write(LaunchPlan plan) throws Exception {
+        write(plan, null, false);
+    }
+
+    /**
+     * @param previous the options the last Play wrote, or null when unknown
+     * @param reapplyPreset true for the "Reapply preset" button
+     */
+    public void write(LaunchPlan plan, LauncherChoices previous, boolean reapplyPreset)
+            throws Exception {
         LauncherChoices c = plan.choices;
         File game = new File(plan.folder);
         File save = new File(game, "port/save");
         File iniDir = new File(save, "Documents/My Games/Skyrim");
         iniDir.mkdirs();
 
-        writePrefs(game, new File(iniDir, "SkyrimPrefs.ini"), c);
-        writeLanguageIni(new File(iniDir, "Skyrim.ini"), game, c);
+        File prefsFile = new File(iniDir, "SkyrimPrefs.ini");
+        boolean full = previous == null || reapplyPreset || !prefsFile.isFile()
+                || previous.preset != c.preset;
+        writePrefs(game, prefsFile, c, full, previous);
+        writeLanguageIni(new File(iniDir, "Skyrim.ini"), game, c, full, previous);
         PluginFiles.write(plan.folder, plan.plugins);
 
         int[] aspect = modes.rawAspect(c.aspect);
         writeLine(new File(save, "display.cfg"), aspect[0] + " " + aspect[1]);
+        int fg = c.frameGen == 1 ? 2 : c.frameGen == 2 ? 3 : c.frameGen == 3 ? 4 :
+                c.frameGen == 4 ? 5 : 0;
+        writeLine(new File(save, "framegen.txt"), Integer.toString(fg));
+        String audio = c.audioDriver == 1 ? "openslES" : c.audioDriver == 2 ? "AAudio" : "default";
+        writeLine(new File(save, "audio_driver.txt"), audio);
         writeLine(new File(save, "touch.cfg"),
-                (c.touchControls ? 1 : 0) + " " + (c.nintendoLayout ? 1 : 0) + " " + c.cameraMode);
+                (c.touchControls ? 1 : 0) + " " + (c.nintendoLayout ? 1 : 0) + " "
+                        + c.cameraMode + " " + (c.touchLabels ? 1 : 0) + " "
+                        + (c.touchColored ? 1 : 0) + " " + c.cameraSensitivity + " "
+                        + (c.touchHotkeys ? 1 : 0) + " " + (c.touchContextual ? 1 : 0));
 
         new File(save, "nativeui.txt").delete();
         writeSwitch(save, "teofis.txt", c.teofis);
         writeSwitch(save, "noasync.txt", !c.asyncRendering);
+        writeSwitch(save, "bilinear.txt", c.bilinear);
+        writeSwitch(save, "devicelock.txt", c.deviceLock);
+        writeSwitch(save, "skse.txt", c.skseEnable);
+        writeSwitch(save, "checkerboard.txt", c.checkerboard);
+        writeLine(new File(save, "renderer.txt"), c.renderer == 1 ? "gles" : "dxvk");
+        writeCpuCores(save, c.cpuCores);
         writeDxvkConf(new File(game, "port/dxvk.conf"), c);
     }
 
     /* ------------------------------------------------------------------ */
 
     /** Keeps what is in the file, starts from the preset's INI, applies the options. */
-    private void writePrefs(File game, File out, LauncherChoices c) throws Exception {
+    private void writePrefs(File game, File out, LauncherChoices c, boolean full,
+                            LauncherChoices p) throws Exception {
+        boolean size = full || p.width != c.width || p.height != c.height;
+        boolean aa = full || p.antialiasing != c.antialiasing;
+        boolean aniso = full || p.anisotropy != c.anisotropy;
+        boolean texq = full || p.textureQuality != c.textureQuality;
+        boolean shadow = full || p.shadowDetail != c.shadowDetail
+                || p.disableShadows != c.disableShadows;
+        boolean decals = full || p.decals != c.decals;
+        boolean blur = full || p.blur != c.blur;
+        boolean dof = full || p.depthOfField != c.depthOfField;
+        boolean fade = full || p.fade != c.fade;
+        boolean fxaa = full || p.fxaa != c.fxaa;
+        boolean vsync = full || p.vsync != c.vsync;
+        boolean trees = full || p.disableTreeAnimations != c.disableTreeAnimations;
+        boolean particles = full || p.particleQuality != c.particleQuality;
+        boolean shortDist = full || p.shortDistances != c.shortDistances;
+        boolean shortLight = full || p.shortLightFade != c.shortLightFade;
+        if (!(size || aa || aniso || texq || shadow || decals || blur || dof || fade
+                || fxaa || vsync || trees || particles || shortDist || shortLight)) {
+            return;
+        }
+
         IniFile ini = IniFile.load(out);
-        File preset = Fs.findCi(game, PRESET_FILES[c.preset]);
-        if (preset != null) ini.merge(preset);
+        if (full) {
+            File preset = Fs.findCi(game, PRESET_FILES[c.preset]);
+            if (preset != null) ini.merge(preset);
+        }
 
-        ini.put("Display", "iSize W", Integer.toString(c.width));
-        ini.put("Display", "iSize H", Integer.toString(c.height));
-        ini.put("Display", "bFull Screen", "1");
-        ini.put("Display", "iMultiSample", Integer.toString(AA_VALUES[c.antialiasing]));
-        ini.put("Display", "iMaxAnisotropy", Integer.toString(ANISO_VALUES[c.anisotropy]));
-        ini.put("Display", "iTexMipMapSkip", Integer.toString(TEXQ_SKIP[c.textureQuality]));
+        if (size) {
+            ini.put("Display", "iSize W", Integer.toString(c.width));
+            ini.put("Display", "iSize H", Integer.toString(c.height));
+            ini.put("Display", "bFull Screen", "1");
+        }
+        if (aa) ini.put("Display", "iMultiSample", Integer.toString(AA_VALUES[c.antialiasing]));
+        if (aniso)
+            ini.put("Display", "iMaxAnisotropy", Integer.toString(ANISO_VALUES[c.anisotropy]));
+        if (texq)
+            ini.put("Display", "iTexMipMapSkip", Integer.toString(TEXQ_SKIP[c.textureQuality]));
 
-        int shadows = SHADOW_RESOLUTION[c.shadowDetail];
         boolean extraLow = c.preset == 0;
-        boolean shadowsOff = c.disableShadows || extraLow;
-        ini.put("Display", "iShadowMapResolution", Integer.toString(shadows));
-        ini.put("Display", "iShadowMapResolutionPrimary", Integer.toString(shadows));
-        ini.put("Display", "iShadowMapResolutionSecondary", Integer.toString(Math.max(512, shadows / 2)));
-        /* Distance, bias and blur belong with the resolution. Without these
-         * keys the game falls back to its compiled defaults (a short distance
-         * and a high bias), so the shadow-map edge crosses the ground near the
-         * player and shadows detach from their casters. */
-        ini.put("Display", "fShadowDistance", SHADOW_DISTANCE[c.shadowDetail]);
-        ini.put("Display", "fInteriorShadowDistance", INTERIOR_SHADOW_DISTANCE);
-        ini.put("Display", "fShadowBiasScale", SHADOW_BIAS[c.shadowDetail]);
-        ini.put("Display", "iBlurDeferredShadowMask", SHADOW_BLUR[c.shadowDetail]);
-        ini.put("Display", "iShadowFilter", "3");
-        ini.put("Display", "iShadowMode", "3");
-        ini.put("Display", "iShadowMaskQuarter", "4");
-        /* Disabling shadows must turn the passes off too: only shrinking the
-         * map leaves the deferred shadow pass running every frame, which made
-         * the option slower than shadows on. Keep the preset's valid map
-         * size/distances and disable the passes explicitly.
-         * Deferred shadows are off: they add a screen-space mask pass and were
-         * part of the profile tested on the device. Land and grass shadows
-         * depend on that path, so they are off too. */
-        ini.put("Display", "bDrawShadows", shadowsOff ? "0" : "1");
-        ini.put("Display", "bDeferredShadows", "0");
-        ini.put("Display", "bDrawLandShadows", "0");
-        ini.put("Display", "bShadowsOnGrass", "0");
-        /* Both pre-passes are off by default in the game and are known to
-         * cause objects and the shadow mask to flash; do not force them on. */
-        ini.put("Display", "bShadowMaskZPrepass", "0");
-        ini.put("Display", "bMainZPrepass", "0");
+        if (shadow) {
+            int shadows = SHADOW_RESOLUTION[c.shadowDetail];
+            boolean shadowsOff = c.disableShadows || extraLow;
+            ini.put("Display", "iShadowMapResolution", Integer.toString(shadows));
+            ini.put("Display", "iShadowMapResolutionPrimary", Integer.toString(shadows));
+            ini.put("Display", "iShadowMapResolutionSecondary",
+                    Integer.toString(Math.max(512, shadows / 2)));
+            /* Distance, bias and blur belong with the resolution. Without these
+             * keys the game falls back to its compiled defaults (a short distance
+             * and a high bias), so the shadow-map edge crosses the ground near the
+             * player and shadows detach from their casters. */
+            ini.put("Display", "fShadowDistance", SHADOW_DISTANCE[c.shadowDetail]);
+            ini.put("Display", "fInteriorShadowDistance", INTERIOR_SHADOW_DISTANCE);
+            ini.put("Display", "fShadowBiasScale", SHADOW_BIAS[c.shadowDetail]);
+            ini.put("Display", "iBlurDeferredShadowMask", SHADOW_BLUR[c.shadowDetail]);
+            ini.put("Display", "iShadowFilter", "3");
+            ini.put("Display", "iShadowMode", "3");
+            ini.put("Display", "iShadowMaskQuarter", "4");
+            /* Disabling shadows must turn the passes off too: only shrinking the
+             * map leaves the deferred shadow pass running every frame, which made
+             * the option slower than shadows on. Keep the preset's valid map
+             * size/distances and disable the passes explicitly.
+             * Deferred shadows are off: they add a screen-space mask pass and were
+             * part of the profile tested on the device. Land and grass shadows
+             * depend on that path, so they are off too. */
+            ini.put("Display", "bDrawShadows", shadowsOff ? "0" : "1");
+            ini.put("Display", "bDeferredShadows", "0");
+            ini.put("Display", "bDrawLandShadows", "0");
+            ini.put("Display", "bShadowsOnGrass", "0");
+            /* Both pre-passes are off by default in the game and are known to
+             * cause objects and the shadow mask to flash; do not force them on. */
+            ini.put("Display", "bShadowMaskZPrepass", "0");
+            ini.put("Display", "bMainZPrepass", "0");
+        }
 
-        int decals = DECAL_COUNT[c.decals];
-        ini.put("Decals", "bDecals", decals > 0 ? "1" : "0");
-        ini.put("Decals", "bSkinnedDecals", decals > 0 ? "1" : "0");
-        ini.put("Decals", "uMaxDecals", Integer.toString(decals));
-        ini.put("Decals", "uMaxSkinDecals", Integer.toString(decals / 10));
-        ini.put("Display", "iMaxDecalsPerFrame", Integer.toString(decals / 10));
-        ini.put("Display", "iMaxSkinDecalsPerFrame", Integer.toString(decals / 40));
+        if (decals) {
+            int dec = DECAL_COUNT[c.decals];
+            ini.put("Decals", "bDecals", dec > 0 ? "1" : "0");
+            ini.put("Decals", "bSkinnedDecals", dec > 0 ? "1" : "0");
+            ini.put("Decals", "uMaxDecals", Integer.toString(dec));
+            ini.put("Decals", "uMaxSkinDecals", Integer.toString(dec / 10));
+            ini.put("Display", "iMaxDecalsPerFrame", Integer.toString(dec / 10));
+            ini.put("Display", "iMaxSkinDecalsPerFrame", Integer.toString(dec / 40));
+        }
 
-        ini.put("Imagespace", "iRadialBlurLevel", Integer.toString(c.blur));
-        ini.put("Imagespace", "bDoDepthOfField", c.depthOfField ? "1" : "0");
+        if (blur) ini.put("Imagespace", "iRadialBlurLevel", Integer.toString(c.blur));
+        if (dof)
+            ini.put("Imagespace", "bDoDepthOfField", c.depthOfField ? "1" : "0");
 
-        String fade = FADE_MULT[c.fade];
-        ini.put("LOD", "fLODFadeOutMultObjects", fade);
-        ini.put("LOD", "fLODFadeOutMultItems", fade);
-        ini.put("LOD", "fLODFadeOutMultActors", fade);
+        if (fade) {
+            if (extraLow) {
+                /* The official "Extra low" preset's own fade values. */
+                ini.put("LOD", "fLODFadeOutMultObjects", "2.0");
+                ini.put("LOD", "fLODFadeOutMultItems", "1.0");
+                ini.put("LOD", "fLODFadeOutMultActors", "2.0");
+            } else {
+                String fm = FADE_MULT[c.fade];
+                ini.put("LOD", "fLODFadeOutMultObjects", fm);
+                ini.put("LOD", "fLODFadeOutMultItems", fm);
+                ini.put("LOD", "fLODFadeOutMultActors", fm);
+            }
+        }
 
-        ini.put("Display", "bFXAAEnabled", c.fxaa ? "1" : "0");
-        ini.put("Display", "iPresentInterval", c.vsync ? "1" : "0");
-        ini.put("MAIN", "bGamepadEnable", "1");
-        ini.put("Controls", "bGamePadRumble", "1");
+        if (fxaa) ini.put("Display", "bFXAAEnabled", c.fxaa ? "1" : "0");
+        if (vsync) ini.put("Display", "iPresentInterval", c.vsync ? "1" : "0");
 
-        if (extraLow) {
+        if (full) {
+            ini.put("MAIN", "bGamepadEnable", "1");
+            ini.put("Controls", "bGamePadRumble", "1");
+        }
+
+        if (full && extraLow) {
             /* The official "Extra low" preset's non-row values: grass off,
              * short LODs, 100 particles, cheap water, no skinned trees. The
              * rows above already carry the preset's textures/AA/decals/DOF. */
-            ini.put("LOD", "fLODFadeOutMultObjects", "2.0");
-            ini.put("LOD", "fLODFadeOutMultItems", "1.0");
-            ini.put("LOD", "fLODFadeOutMultActors", "2.0");
             ini.put("Display", "fTreesMidLODSwitchDist", "1800.0000");
             ini.put("Display", "fMeshLODLevel2FadeTreeDistance", "1024.0000");
             ini.put("Display", "fMeshLODLevel1FadeTreeDistance", "1422.0000");
@@ -178,12 +252,32 @@ public final class GameConfigWriter {
             ini.put("Water", "iWaterReflectHeight", "64");
             ini.put("Water", "iWaterReflectWidth", "64");
         }
-        if (c.disableTreeAnimations || extraLow) {
-            ini.put("Trees", "bRenderSkinnedTrees", "0");
-            ini.put("Trees", "uiMaxSkinnedTreesToRender", extraLow ? "20" : "40");
-        } else {
-            ini.put("Trees", "bRenderSkinnedTrees", "1");
-            ini.put("Trees", "uiMaxSkinnedTreesToRender", "40");
+        if (trees) {
+            if (c.disableTreeAnimations || extraLow) {
+                ini.put("Trees", "bRenderSkinnedTrees", "0");
+                ini.put("Trees", "uiMaxSkinnedTreesToRender", extraLow ? "20" : "40");
+            } else {
+                ini.put("Trees", "bRenderSkinnedTrees", "1");
+                ini.put("Trees", "uiMaxSkinnedTreesToRender", "40");
+            }
+        }
+        if (particles) {
+            int count = PARTICLE_COUNT[Math.max(0, Math.min(3, c.particleQuality))];
+            ini.put("Particles", "iMaxParticles", Integer.toString(count));
+        }
+        if (shortDist && c.shortDistances) {
+            ini.put("Display", "fTreesMidLODSwitchDist", "1200.0000");
+            ini.put("Display", "fMeshLODLevel2FadeTreeDistance", "512.0000");
+            ini.put("Display", "fMeshLODLevel1FadeTreeDistance", "711.0000");
+            ini.put("Display", "fMeshLODLevel2FadeDist", "768.0000");
+            ini.put("Display", "fMeshLODLevel1FadeDist", "1024.0000");
+        }
+        if (shortLight && c.shortLightFade) {
+            ini.put("Display", "fLightLODStartFade", "300.0000");
+            ini.put("Display", "fSpecularLODStartFade", "150.0000");
+            ini.put("Display", "fShadowLODStartFade", "75.0000");
+            ini.put("Display", "fDecalLOD1", "250.0000");
+            ini.put("Display", "fDecalLOD2", "400.0000");
         }
 
         ini.save(out);
@@ -191,25 +285,55 @@ public final class GameConfigWriter {
 
     /** sLanguage lives in Skyrim.ini; the folder's Skyrim_default.ini is the base
      *  when it is there (a game folder copied without it still gets the language). */
-    private void writeLanguageIni(File out, File game, LauncherChoices c) throws Exception {
+    private void writeLanguageIni(File out, File game, LauncherChoices c, boolean full,
+                                  LauncherChoices p) throws Exception {
+        boolean missing = !out.isFile();
+        boolean writeAll = full || missing;
+        boolean lang = writeAll || p.language != c.language;
+        boolean trees = writeAll || p.disableTreeAnimations != c.disableTreeAnimations;
+        boolean grass = writeAll || p.disableGrass != c.disableGrass;
+        boolean shortDist = writeAll || p.shortDistances != c.shortDistances;
+        if (!(writeAll || lang || trees || grass || shortDist)) return;
+
         IniFile ini = IniFile.load(out);
-        if (!out.isFile()) ini.merge(Fs.findCi(game, "Skyrim_default.ini"));
-        ini.put("General", "sLanguage", LANG_CODES[c.language]);
+        if (missing) ini.merge(Fs.findCi(game, "Skyrim_default.ini"));
         boolean extraLow = c.preset == 0;
-        /* Grass lives in Skyrim.ini, not SkyrimPrefs.ini. Extra low turns it
-         * off; any other preset turns it back on. */
-        ini.put("Grass", "bAllowCreateGrass", extraLow ? "0" : "1");
-        ini.put("Grass", "bAllowLoadGrass", extraLow ? "0" : "1");
-        ini.put("Grass", "bDrawShaderGrass", extraLow ? "0" : "1");
-        /* Sun shadows are re-projected on a timer. The default transition is
-         * slow enough to look like the whole shadow sliding sideways while
-         * walking; make the update immediate and frequent instead. These live
-         * in Skyrim.ini [Display], not SkyrimPrefs.ini. */
-        ini.put("Display", "fSunShadowUpdateTime", "0.0000");
-        ini.put("Display", "fSunUpdateThreshold", "0.1000");
-        /* fUpdateBudget lives in Skyrim.ini [Trees]; 1.5 is the game's default. */
-        ini.put("Trees", "fUpdateBudget",
-                (extraLow || c.disableTreeAnimations) ? "0.0000" : "1.5000");
+        boolean grassOff = extraLow || c.disableGrass;
+        if (writeAll) {
+            ini.put("General", "sLanguage", LANG_CODES[c.language]);
+            /* Grass lives in Skyrim.ini, not SkyrimPrefs.ini. Extra low turns it
+             * off; any other preset turns it back on unless Disable grass is on. */
+            ini.put("Grass", "bAllowCreateGrass", grassOff ? "0" : "1");
+            ini.put("Grass", "bAllowLoadGrass", grassOff ? "0" : "1");
+            ini.put("Grass", "bDrawShaderGrass", grassOff ? "0" : "1");
+            /* Sun shadows are re-projected on a timer. The default transition is
+             * slow enough to look like the whole shadow sliding sideways while
+             * walking; make the update immediate and frequent instead. These live
+             * in Skyrim.ini [Display], not SkyrimPrefs.ini. */
+            ini.put("Display", "fSunShadowUpdateTime", "0.0000");
+            ini.put("Display", "fSunUpdateThreshold", "0.1000");
+            /* fUpdateBudget lives in Skyrim.ini [Trees]; 1.5 is the game's default. */
+            ini.put("Trees", "fUpdateBudget",
+                    (extraLow || c.disableTreeAnimations) ? "0.0000" : "1.5000");
+        } else {
+            if (lang) ini.put("General", "sLanguage", LANG_CODES[c.language]);
+            if (trees) {
+                ini.put("Trees", "fUpdateBudget",
+                        (extraLow || c.disableTreeAnimations) ? "0.0000" : "1.5000");
+            }
+        }
+        if (grass) {
+            ini.put("Grass", "bAllowCreateGrass", grassOff ? "0" : "1");
+            ini.put("Grass", "bAllowLoadGrass", grassOff ? "0" : "1");
+            ini.put("Grass", "bDrawShaderGrass", grassOff ? "0" : "1");
+        }
+        if (shortDist && c.shortDistances) {
+            ini.put("TerrainManager", "fTreeLoadDistance", "6000.0000");
+            ini.put("TerrainManager", "fBlockMaximumDistance", "25000.0000");
+            ini.put("TerrainManager", "fBlockLevel1Distance", "8192.0000");
+            ini.put("TerrainManager", "fBlockLevel0Distance", "5120.0000");
+            ini.put("TerrainManager", "fSplitDistanceMult", "0.3000");
+        }
         ini.save(out);
     }
 
@@ -218,6 +342,12 @@ public final class GameConfigWriter {
         File f = new File(save, name);
         if (on && !f.isFile()) new FileOutputStream(f).close();
         if (!on && f.isFile()) f.delete();
+    }
+
+    private void writeCpuCores(File save, int mode) throws IOException {
+        writeSwitch(save, "singlecore.txt", mode == 3);
+        writeSwitch(save, "allcores.txt", mode == 1);
+        writeSwitch(save, "fastcores.txt", mode == 2);
     }
 
     /** Only the keys the launcher manages are rewritten; everything the user

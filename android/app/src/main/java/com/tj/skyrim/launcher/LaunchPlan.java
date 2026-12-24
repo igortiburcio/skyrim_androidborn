@@ -10,7 +10,7 @@ import java.util.List;
 public final class LaunchPlan {
 
     final String folder;
-    final LauncherChoices choices;
+    public final LauncherChoices choices;
     final List<Plugin> plugins;
     final Driver driver;
 

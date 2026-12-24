@@ -8,7 +8,7 @@ Tested on a **Retroid Pocket G2** (Adreno A22, Android 15). Also tested on a
 **Xiaomi 15T** (Mali-G720, Android 15) with the PanVK driver. Mali and
 Immortalis devices need that driver; see the first section.
 
-Current version: **1.1.8** — see [CHANGELOG.md](CHANGELOG.md).
+Current version: **1.2.1** — see [CHANGELOG.md](CHANGELOG.md).
 
 ## Mali and Immortalis GPUs: install the PanVK driver first
 
@@ -82,7 +82,10 @@ and the PC executable/DLLs are skipped.
 Everything the port writes goes into a `port` folder inside the game folder.
 Saves live under `port/save/Documents/My Games/Skyrim`; the log is
 `port/log.txt` and the run before it is kept as `port/log.prev.txt`.
-Uninstalling the app does not delete them.
+The log is opened by the launcher before the native code loads, so an
+immediate startup crash still leaves its reason there. If the game folder
+cannot be written, the log goes to the app's external files folder instead.
+Uninstalling the app does not delete saves.
 
 ### Removing a copy
 
@@ -93,21 +96,50 @@ also clears it, so choose another copy before pressing Play.
 
 ## Controls
 
-- Bluetooth, USB and integrated controllers use the Xbox layout by default;
-  enable the Nintendo layout to swap A/B and X/Y.
-- The touch overlay has a left stick, A/B/X/Y, LT/RT, shoulders, Start and
-  Back, all labelled, plus a keyboard button and Xbox View/Menu symbols.
-  LT/RT are the left/right hand attacks.
-- **Camera control** in the launcher picks between **Touch drag** (default:
-  slide a finger anywhere outside the buttons and the movement stick; the
-  camera follows the swipe and stops when you lift) and **Joystick** (the
-  fixed-base analog stick on the right half of the screen).
+- [Controllers use the Xbox layout by default — Nintendo layouts can be swapped in the launcher] Bluetooth, USB and integrated pads work in game; Android pads without an SDL mapping use a standard raw controller fallback.
+- [Touch overlay has every control labelled — play without a controller] Left stick, A/B/X/Y, LT/RT, shoulders, Start and Back, plus a keyboard button, Xbox View/Menu symbols, Sneak (L3) by the left stick and Toggle POV (R3) by the camera. LT/RT are the left/right hand attacks.
+- [Touch layout editor moves every button — arrange the overlay for your grip] **Input/Output → Edit touch layout** drags any control; Save writes `port/save/touch_layout.cfg` and Reset returns to the built-in layout. **Hotkey buttons (1-8)** adds favourite-key taps at the top, also draggable.
+- [Custom touch icons are PNG files in `port/icons` — match your own artwork] Name a file after the button (`A.png`, `Start.png`, `Sneak.png`, `H1.png`…) and restart; delete the file to return to the drawn symbol.
+- [Camera control in the launcher — pick the feel that suits your thumb] **Touch drag** (default) lets you slide a finger anywhere outside the controls, including while holding a button, and the camera follows the swipe and stops when you lift; **Joystick** keeps the fixed-base analog stick on the right half of the screen.
 
 ## Settings
 
 **Game Files** holds the folder chooser, the Steam sign-in/download and the
-removal buttons. **Settings** opens three tabs: **Graphics**, **GPU Driver**
-and **Plugins**.
+removal buttons. **Settings** opens six tabs: **Graphics**, **Input/Output**,
+**Advanced**, **GPU Driver**, **Plugins** and **Support**.
+
+The launcher writes only the game settings that changed, so hand edits to
+`SkyrimPrefs.ini` and `Skyrim.ini` survive. **Reapply preset** writes the
+whole preset again when you want a clean start. **Play** checks the loose
+language files for the selected game language first and lists any missing
+files; when the English files are present it offers **Use English**.
+
+**Input/Output** collects the touch overlay controls (labels, colour tint,
+camera sensitivity, hotkey buttons, contextual A/RB visibility), the camera
+mode, Nintendo layout, the layout editor and the audio driver (Default,
+OpenSL ES or AAudio). Contextual visibility reads the HUD's ActivateButton and
+CompassShoutMeter state and hides A when nothing can be used and RB when no
+shout is available. **Advanced** holds CPU cores (Automatic, All cores, Fast
+cores only, One fast core) and optional speed-ups: disable grass, particle
+quality, shorter terrain/tree and light/shine distances, bilinear texture
+filtering, frame generation and the Direct3D thread lock. All of them are off
+unless chosen.
+
+**Plugins** marks Special Edition plugins with `(SE)` and disables any plugin
+whose master files are missing, naming the missing master. **Play** skips
+damaged or 64-bit SKSE plugin DLLs and records them in `port/log.txt`; a bad
+plugin cannot stop the game from starting. **Enable SKSE plugins (experimental)**
+in Advanced runs 32-bit plugins whose imports are available through the port's
+x86 interpreter; anything unsupported is skipped and named in the log.
+
+### Special Edition mod archives
+
+When you press **Play**, `.bsa` archives in `Data` that use the Special Edition
+v105 LZ4 format are converted once into `port/bsa_converted` as uncompressed
+Legendary Edition v104 archives (names, folder structure and file hashes kept).
+The original archive is never changed or deleted. The cache is reused until
+the source archive changes; damaged or big-endian Xbox archives are skipped so
+they cannot stop the game.
 
 | Setting | What it does | Why it helps |
 |---|---|---|
@@ -123,6 +155,16 @@ and **Plugins**.
 | **Sustained performance mode** | Asks Android for a steady clock instead of short boosts. | Can keep the device cooler and the fan quieter. |
 | **Touch controls / Nintendo layout** | Shows the touch overlay; swaps A/B and X/Y on controllers. | Play without a controller, or match Nintendo buttons. |
 | **Camera control** | Picks the drag-anywhere camera or the fixed-base look stick. | Use the camera that feels right on your phone. |
+| **FPS counter** | Off, Frame rate, or Full (frame times, memory and GPU load). | See only the diagnostics you need. |
+| **Reapply preset** | Writes the whole chosen preset to the INIs again on the next Play. | Keeps hand edits until you ask for a clean preset. |
+| **CPU cores** (Advanced) | Automatic, All cores, Fast cores only or One fast core. | Tunes which cores the game's threads use on your phone. |
+| **Speed-ups** (Advanced) | Disable grass, particle quality, shorter distances, bilinear filtering. | Optional savings for a GPU-bound phone; off by default. |
+| **Audio driver** (Input/Output) | Default, OpenSL ES or AAudio. | Pick the output path that avoids delay on your device. |
+| **Edit touch layout** (Input/Output) | Drag any touch button; Save or Reset. | Put controls where your thumbs reach. |
+| **Frame generation** (Advanced) | Off, 2x/3x crossfade or 2x/3x motion-compensated. | Experimental smoother motion; off by default. Motion compensation is CPU-heavy. |
+| **Contextual visibility** (Input/Output) | Hides A without an activation target and RB without a shout. | Less clutter; uses the HUD menu's own visibility flags. |
+| **Checkerboard pass** (Advanced) | Halves the main-scene viewport height and reconstructs full lines at Present. | Experimental render-path saving; off by default. |
+| **Renderer** (Advanced) | DXVK (Vulkan) or OpenGL ES 3 probe with automatic DXVK fallback. | Lets the port probe GLES 3 without risking startup. |
 
 **Plugins** (in Settings) sets the load order and which plugins are active.
 The five official masters keep their required order at the top; only mods can
@@ -181,6 +223,62 @@ launcher installs the same driver zips the emulators use.
 
 ## Technical details
 
+### Renderer
+
+The port uses DXVK 1.10.3 (D3D9 to Vulkan 1.1) with Android presentation and
+the custom-driver loader. **Advanced → Renderer** can select
+**OpenGL ES 3 (probe, DXVK fallback)**: before the game window opens the port
+creates a hidden SDL GLES 3 context, checks `GL_VERSION` starts with
+`OpenGL ES 3`, logs the result, and automatically falls back to DXVK/Vulkan if
+the probe fails or the GLES path is unavailable. The probe also runs a real
+GLES 3 self-test through the active `gles_render` layer (shader program,
+D3D9 format texture upload with BGRA swizzle, sampler/state translation, VBO,
+FBO render target, clear, draw and readback). The D3D9-to-GLES format mapping
+and translation layer are in place as tested foundations (color, depth and
+compressed formats, plus a D3D9 shader bytecode translator for vs/ps 2.0/3.0
+ALU/TEXLD subsets whose GLSL ES 3.00 output is compiled and linked in the
+GLES self-test; the layer also accepts vertex/index buffers, D3D9 vertex
+declarations and indexed draws). With **Renderer → OpenGL ES 3** selected, the
+D3D9 bridge also runs a shadow audit over the real game command stream
+(textures, vertex declarations, shader bytecode, render/sampler states and
+draws), mirrors supported resources/data/shaders and executes supported
+indexed draws into a hidden GLES render target, logs what the translator still
+lacks, and keeps DXVK/Vulkan active for presentation until the entire stream
+is covered. On Android the game frame is presented directly by `eglSwapBuffers` on the game
+window once the complete frame is supported: the port attaches an EGL ES3
+surface to the game's native window, defers DXVK swap-chain creation while GLES
+owns the window, and mirrors the touch overlay (disc/font/icon textures and
+textured quads) into the same GLES frame, and composites it over every
+presented frame. When direct EGL is unavailable (for example in a desktop test
+build), the frame is copied into the D3D9 backbuffer for DXVK to present
+instead. On the first capability/upload/shader/draw failure the EGL surface is
+released, the active GLES route disables itself automatically and the DXVK
+fallback takes over the window. The active route covers FVF vertex layouts,
+transforms, DrawPrimitive/UP, indexed UP draws, render targets backed by
+textures or standalone surfaces, StretchRect/ColorFill, UpdateTexture,
+UpdateSurface, GetRenderTargetData, ProcessVertices, cube and volume textures
+(including partial face/box uploads), MRT slots 1-3, multiple vertex streams,
+partial 32-bit texture rectangle uploads, compressed/expanded texture uploads,
+locked surface/system-memory uploads, partial Clear rectangles, viewport/scissor,
+blend equations/factors, stencil, color-write and alpha-test state, and real
+linked D3D9 vertex/pixel shader programs with uploaded constants and up to 16
+samplers. Render-target textures use their own orientation and
+per-target clip-Y/viewport/scissor handling so auxiliary targets sample upright.
+The checkerboard pass is reconstructed by a GLES shader during direct
+presentation instead of only on the DXVK backbuffer. Frame generation also runs
+on the direct GLES path: 2x/3x crossfade blends current and previous GLES frames
+in a shader, motion-compensated modes compute CPU blocks and upload the
+interpolated frames, and the touch overlay is composited from a GLES texture
+into every output frame. HDR/cube/volume uploads accept base-level sampling for
+all mip levels and extra DXT2/DXT4 and A8B8G8R8/G16R16 formats. The shader
+translator emits complete GLSL ES 3.00 programs with semantic interfaces,
+constants, structured control flow, relative addressing, predicates and wider
+ALU/TEX coverage; the SKSE interpreter also covers wider x86/SSE and string
+instructions plus a minimal messaging interface. Direct presentation and the
+full game stream still need validation on a real device before GLES can replace
+DXVK as the default renderer; unsupported guest operations trigger the
+automatic DXVK fallback instead of drawing a wrong frame.
+
 ### Game files
 
 The game folder only needs the data from the 2011 game:
@@ -216,6 +314,11 @@ Optional switches: create an empty file with one of these names in
 | `facerebuild.txt` | Written by **Repair character face**: asks the game for the race menu once, on the next save load, so a dark head is rebuilt. Removed after it is used; `nofacerebuild.txt` turns it off. |
 | `facetrace.txt` | Logs every face tint the game builds and writes a DDS dump to `port/save/texdump` (also written by **Repair character face**). |
 | `comlimit.txt` | Diagnostics: a number such as `2048` caps how many video objects may be alive at once. The log and `comdump.txt` name the kinds that fill the table. |
+| `skse.txt` | Same as **Advanced → Enable SKSE plugins (experimental)**. |
+| `noskse.txt` | Disables the SKSE plugin scan for a test run. |
+| `bilinear.txt` | Same as **Advanced → Bilinear texture filtering**. |
+| `framegen.txt` | `2`/`3` crossfade, `4`/`5` motion-compensated frame generation (off by default). |
+| `touch_layout.cfg` | Saved touch button positions (written by the layout editor). |
 
 ### Building from source
 

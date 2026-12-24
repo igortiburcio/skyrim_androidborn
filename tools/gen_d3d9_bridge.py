@@ -63,13 +63,13 @@ IFACES = {
         ("EndStateBlock", "O:IDirect3DStateBlock9"), ("SetClipStatus", "p"), ("GetClipStatus", "p"),
         ("GetTexture", "u O:IDirect3DBaseTexture9"), ("SetTexture", "u o:IDirect3DBaseTexture9"),
         ("GetTextureStageState", "u u p"), ("SetTextureStageState", "u u u"),
-        ("GetSamplerState", "u u p"), ("SetSamplerState", "u u u"), ("ValidateDevice", "p"),
+        ("GetSamplerState", "u u p"), ("SetSamplerState", "X"), ("ValidateDevice", "p"),
         ("SetPaletteEntries", "u p"), ("GetPaletteEntries", "u p"), ("SetCurrentTexturePalette", "u"),
         ("GetCurrentTexturePalette", "p"), ("SetScissorRect", "X"), ("GetScissorRect", "X"),
         ("SetSoftwareVertexProcessing", "u"), ("GetSoftwareVertexProcessing", ""), ("SetNPatchMode", "f"),
         ("GetNPatchMode", "X"), ("DrawPrimitive", "u u u"), ("DrawIndexedPrimitive", "u i u u u u"),
         ("DrawPrimitiveUP", "u u p u"), ("DrawIndexedPrimitiveUP", "u u u u p u p u"),
-        ("ProcessVertices", "u u u o:IDirect3DVertexBuffer9 o:IDirect3DVertexDeclaration9 u"),
+        ("ProcessVertices", "X"),
         ("CreateVertexDeclaration", "p O:IDirect3DVertexDeclaration9"),
         ("SetVertexDeclaration", "o:IDirect3DVertexDeclaration9"),
         ("GetVertexDeclaration", "O:IDirect3DVertexDeclaration9"), ("SetFVF", "u"), ("GetFVF", "p"),
@@ -150,6 +150,7 @@ def gen():
             args = spec.split() if spec else []
             o.append("static void %s(CPU *c) {" % fn)
             o.append("    %s *self = (%s *)com_host(ARG(0));" % (iface, iface))
+            o.append('    if (gles_bridge_enabled()) gles_bridge_note("%s::%s", c);' % (iface, name))
             o.append("    if (g_d3d_trace) d3d_trace(c, \"%s::%s\", %d);" % (iface, name, len(args)))
             if name.startswith("Draw") and not name.endswith("Patch"):
                 o.append("    if (g_bisect && d3d_skip_draw()) { RET(0, %d); return; }" % (len(args) + 1))
@@ -186,6 +187,33 @@ def gen():
                 continue
             o.append("    auto r = bridge_call(self, &%s::%s%s%s);" % (iface, name, ", " if call else "", ", ".join(call)))
             o.extend(post)
+            post_kind = {"CreateVertexDeclaration": 0, "CreateVertexShader": 1, "CreatePixelShader": 2}.get(name)
+            if post_kind is not None:
+                outvar = None
+                for k, a in enumerate(args):
+                    if a.startswith("O:"):
+                        outvar = "out%d" % k
+                        break
+                if outvar:
+                    o.append("    if (gles_bridge_enabled() && %s) gles_bridge_created(%d, %s, GPTR(ARG(1)));" % (outvar, post_kind, outvar))
+            surf_kind = {"CreateRenderTarget": 0, "CreateDepthStencilSurface": 1,
+                         "CreateOffscreenPlainSurface": 2}.get(name)
+            if surf_kind is not None:
+                outvar = None
+                for k, a in enumerate(args):
+                    if a.startswith("O:"):
+                        outvar = "out%d" % k
+                        break
+                if outvar:
+                    o.append("    if (gles_bridge_enabled() && %s) gles_bridge_surface_created(%s, ARG(1), ARG(2), ARG(3), %d);" % (outvar, outvar, surf_kind))
+            if name == "CreateVolumeTexture":
+                outvar = None
+                for k, a in enumerate(args):
+                    if a.startswith("O:"):
+                        outvar = "out%d" % k
+                        break
+                if outvar:
+                    o.append("    if (gles_bridge_enabled() && %s) gles_bridge_volume_texture(%s, ARG(1), ARG(2), ARG(3), ARG(6));" % (outvar, outvar))
             o.append("    RET((uint32_t)r, %d);" % (len(args) + 1))
             o.append("}")
             o.append("")

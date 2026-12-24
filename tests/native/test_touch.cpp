@@ -13,6 +13,14 @@ TEST(button_layout_anchors_to_the_corner) {
     touch::button_pos(touch::kButtons[9], A, &x, &y);  /* Start */
     CHECK_NEAR(x, 1.0f - 0.36f / A, 1e-6);
     CHECK_NEAR(y, 0.07, 1e-6);
+
+    touch::button_pos(touch::kButtons[10], A, &x, &y);  /* Sneak */
+    CHECK_NEAR(x, 0.42f / A, 1e-6);
+    CHECK_NEAR(y, 0.48, 1e-6);
+
+    touch::button_pos(touch::kButtons[11], A, &x, &y);  /* Toggle POV */
+    CHECK_NEAR(x, 1.0f - 0.42f / A, 1e-6);
+    CHECK_NEAR(y, 0.48, 1e-6);
 }
 
 TEST(hit_test_finds_the_button_under_the_finger) {
@@ -26,6 +34,12 @@ TEST(hit_test_finds_the_button_under_the_finger) {
 
     touch::button_pos(touch::kButtons[7], A, &x, &y);  /* RT */
     CHECK_INT(touch::hit_button(x, y, A), 7);
+
+    touch::button_pos(touch::kButtons[10], A, &x, &y);  /* Sneak */
+    CHECK_INT(touch::hit_button(x, y, A), 10);
+
+    touch::button_pos(touch::kButtons[11], A, &x, &y);  /* POV */
+    CHECK_INT(touch::hit_button(x, y, A), 11);
 
     CHECK_INT(touch::hit_button(0.5f, 0.5f, A), -1);
 }
@@ -66,6 +80,7 @@ TEST(move_stick_centres_and_clamps) {
 
 TEST(look_stick_up_is_forward) {
     float sx, sy;
+    const float up = 0.27f + (1.0f - 0.27f) * 0.5f;
 
     touch::look_stick(touch::kLookX, touch::kLookY, A, &sx, &sy);
     CHECK_NEAR(sx, 0.0, 1e-6);
@@ -73,14 +88,27 @@ TEST(look_stick_up_is_forward) {
 
     /* finger above the base = look up = +1 for the game */
     touch::look_stick(touch::kLookX, touch::kLookY - 0.075f, A, &sx, &sy);
-    CHECK_NEAR(sy, 0.5, 1e-5);
+    CHECK_NEAR(sy, up, 1e-5);
 
     touch::look_stick(touch::kLookX, touch::kLookY + 0.075f, A, &sx, &sy);
-    CHECK_NEAR(sy, -0.5, 1e-5);
+    CHECK_NEAR(sy, -up, 1e-5);
 
     touch::look_stick(touch::kLookX + 0.075f, touch::kLookY, A, &sx, &sy);
-    CHECK_NEAR(sx, 0.075f * A / touch::kLookR, 1e-5);
+    float raw = 0.075f * A / touch::kLookR;
+    float expected = 0.27f + (1.0f - 0.27f) * raw;
+    CHECK_NEAR(sx, expected, 1e-5);
     CHECK_NEAR(sy, 0.0, 1e-6);
+}
+
+TEST(look_stick_leaves_the_deadzone) {
+    float sx, sy;
+
+    touch::look_stick(touch::kLookX, touch::kLookY - 0.001f, A, &sx, &sy);
+    CHECK_NEAR(sx, 0.0, 1e-6);
+    CHECK_NEAR(sy, 0.0, 1e-6);
+
+    touch::look_stick(touch::kLookX, touch::kLookY - 0.01f, A, &sx, &sy);
+    CHECK(sy > touch::kLookDeadzone);
 }
 
 TEST(look_stick_clamps_to_the_unit_circle) {
@@ -149,11 +177,43 @@ TEST(camera_step_keeps_the_sign) {
 }
 
 TEST(button_table_shape) {
-    CHECK_INT(touch::kButtonCount, 10);
+    CHECK_INT(touch::kButtonCount, 12);
     CHECK_STR(touch::kButtons[0].name, "A");
     CHECK_STR(touch::kButtons[9].name, "Start");
     CHECK_INT(touch::kButtons[6].trig, 1);  /* LT */
     CHECK_INT(touch::kButtons[7].trig, 2);  /* RT */
+    CHECK_STR(touch::kButtons[10].name, "Sneak");
+    CHECK_INT(touch::kButtons[10].bit, 0x0040);  /* L3 */
+    CHECK_STR(touch::kButtons[10].label, "SNEAK");
+    CHECK_STR(touch::kButtons[11].name, "POV");
+    CHECK_INT(touch::kButtons[11].bit, 0x0080);  /* R3 */
+    CHECK_STR(touch::kButtons[11].label, "POV");
+}
+
+TEST(layout_has_no_overlapping_controls) {
+    const float aspects[] = {4.0f / 3.0f, 16.0f / 9.0f, 20.0f / 9.0f};
+    for (float aspect : aspects) {
+        float bx[32], by[32];
+        for (int i = 0; i < touch::kButtonCount; i++) {
+            float x, y;
+            touch::button_pos(touch::kButtons[i], aspect, &x, &y);
+            bx[i] = x * aspect;  // height units
+            by[i] = y;
+            for (int j = 0; j < i; j++) {
+                float dx = bx[i] - bx[j], dy = by[i] - by[j];
+                float min_d = touch::kButtons[i].r + touch::kButtons[j].r;
+                CHECK(dx * dx + dy * dy >= min_d * min_d - 1e-6f);
+            }
+            float ldx = bx[i] - touch::kStickX, ldy = by[i] - (1.0f + touch::kStickY);
+            float lr = touch::kButtons[i].r + touch::kStickR;
+            CHECK(ldx * ldx + ldy * ldy > lr * lr);
+            if (i >= 10) {  // the new buttons must also clear the fixed look stick
+                float rdx = bx[i] - touch::kLookX * aspect, rdy = by[i] - touch::kLookY;
+                float rr = touch::kButtons[i].r + touch::kLookR;
+                CHECK(rdx * rdx + rdy * rdy > rr * rr);
+            }
+        }
+    }
 }
 
 int main(void) {
@@ -163,6 +223,7 @@ int main(void) {
     RUN(stick_base_is_where_the_thumb_starts);
     RUN(move_stick_centres_and_clamps);
     RUN(look_stick_up_is_forward);
+    RUN(look_stick_leaves_the_deadzone);
     RUN(look_stick_clamps_to_the_unit_circle);
     RUN(camera_step_emits_one_stick_and_keeps_the_rest);
     RUN(camera_step_compensates_the_game_deadzone);
@@ -170,5 +231,6 @@ int main(void) {
     RUN(camera_step_below_the_minimum_stops);
     RUN(camera_step_keeps_the_sign);
     RUN(button_table_shape);
+    RUN(layout_has_no_overlapping_controls);
     return th_report("touch_math");
 }

@@ -166,6 +166,57 @@ public class PluginRegistryTest {
     }
 
     @Test
+    public void pluginWithMissingMasterIsDisabledAndNamed() throws Exception {
+        File game = gameWith("Skyrim.esm", "Mod.esp");
+        File mod = new File(game, "Data/Mod.esp");
+        writeRecord(mod, 1.70f, "Skyrim.esm", "Missing.esm");
+        FakeSettings settings = new FakeSettings(game);
+
+        PluginRegistry registry = new PluginRegistry(settings);
+        registry.reload();
+
+        Plugin p = null;
+        for (Plugin q : registry.plugins()) if (q.name.equals("Mod.esp")) p = q;
+        assertTrue(p != null && p.blocked());
+        assertEquals(Arrays.asList("Missing.esm"), p.missingMasters);
+        assertFalse(p.on);
+        assertFalse(onNames(registry).contains("Mod.esp"));
+    }
+
+    @Test
+    public void specialEditionPluginIsMarkedButStillAllowed() throws Exception {
+        File game = gameWith("Skyrim.esm", "Mod.esp");
+        writeRecord(new File(game, "Data/Mod.esp"), 1.71f, "Skyrim.esm");
+        FakeSettings settings = new FakeSettings(game);
+        settings.on.add("Mod.esp");
+        settings.written = future();
+
+        PluginRegistry registry = new PluginRegistry(settings);
+        registry.reload();
+
+        Plugin p = null;
+        for (Plugin q : registry.plugins()) if (q.name.equals("Mod.esp")) p = q;
+        assertTrue(p != null && p.specialEdition);
+        assertFalse(p.blocked());
+        assertTrue(p.on);
+    }
+
+    @Test
+    public void bracketsInPluginNamesAreOrdinaryFiles() throws Exception {
+        File game = gameWith("Skyrim.esm", "Mod [v1.2].esp");
+        FakeSettings settings = new FakeSettings(game);
+        settings.written = future();
+        settings.order.add("Mod [v1.2].esp");
+        settings.on.add("Mod [v1.2].esp");
+
+        PluginRegistry registry = new PluginRegistry(settings);
+        registry.reload();
+
+        assertEquals(Arrays.asList("Skyrim.esm", "Mod [v1.2].esp"), names(registry));
+        assertTrue(onNames(registry).contains("Mod [v1.2].esp"));
+    }
+
+    @Test
     public void noDataFolderMeansNoPlugins() throws Exception {
         File game = tmp.newFolder("game");
         FakeSettings settings = new FakeSettings(game);
@@ -218,6 +269,30 @@ public class PluginRegistryTest {
 
     private static long future() {
         return System.currentTimeMillis() + 3600_000L;
+    }
+
+    private static void writeRecord(File f, float version, String... masters)
+            throws Exception {
+        java.io.ByteArrayOutputStream body = new java.io.ByteArrayOutputStream();
+        java.nio.ByteBuffer hd = java.nio.ByteBuffer.allocate(4)
+                .order(java.nio.ByteOrder.LITTLE_ENDIAN).putFloat(version);
+        body.write("HEDR".getBytes("ISO-8859-1"));
+        body.write(4); body.write(0); body.write(hd.array());
+        for (String m : masters) {
+            byte[] b = (m + "\0").getBytes("UTF-8");
+            body.write("MAST".getBytes("ISO-8859-1"));
+            body.write(b.length & 0xFF); body.write((b.length >> 8) & 0xFF);
+            body.write(b);
+        }
+        byte[] data = body.toByteArray();
+        java.nio.ByteBuffer h = java.nio.ByteBuffer.allocate(24)
+                .order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        h.put((byte) 'T').put((byte) 'E').put((byte) 'S').put((byte) '4');
+        h.putInt(data.length).putInt(0).putInt(0);
+        h.putShort((short) 0).putShort((short) 0).putShort((short) 44).putShort((short) 0);
+        try (java.io.FileOutputStream out = new java.io.FileOutputStream(f)) {
+            out.write(h.array()); out.write(data);
+        }
     }
 
     private static void write(File f, String text) throws Exception {

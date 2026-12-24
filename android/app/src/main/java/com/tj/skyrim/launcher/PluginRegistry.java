@@ -70,10 +70,24 @@ public final class PluginRegistry {
             position.putIfAbsent(order.get(i).toLowerCase(Locale.ROOT), i);
         }
 
+        Set<String> available = lowerSet(names);
         for (String n : names) {
             boolean isOn = active.contains(n.toLowerCase(Locale.ROOT))
                     || (firstRun && PluginFiles.isOfficialMaster(n));
-            plugins.add(new Plugin(n, isOn));
+            Plugin p = new Plugin(n, isOn);
+            File file = Fs.findCi(data, n);
+            PluginCheck.Info info = file == null ? null : PluginCheck.inspect(file);
+            if (info != null) {
+                p.headerVersion = info.headerVersion;
+                p.specialEdition = info.specialEdition;
+                p.lightMaster = info.light;
+                for (String master : info.masters) {
+                    if (!available.contains(master.toLowerCase(Locale.ROOT)))
+                        p.missingMasters.add(master);
+                }
+            }
+            if (p.blocked()) p.on = false;
+            plugins.add(p);
         }
 
         /* Official masters first in their required order, then other ESMs,

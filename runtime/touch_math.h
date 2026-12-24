@@ -25,6 +25,8 @@ inline const Button kButtons[] = {
     {"RT", 0, 1, 0, -0.12f, 0.42f, 0.06f, 0xFFB0B0B0, 2, "RT", 0xF0FFFFFF},
     {"Back", 0x0020, 0, 0, 0.36f, 0.07f, 0.045f, 0xFFD0D0D0, 0, nullptr, 0xFF101010},
     {"Start", 0x0010, 1, 0, -0.36f, 0.07f, 0.045f, 0xFFFFFFFF, 0, nullptr, 0xFF101010},
+    {"Sneak", 0x0040, 0, 0, 0.42f, 0.48f, 0.06f, 0xFF9070D0, 0, "SNEAK", 0xF0FFFFFF},
+    {"POV", 0x0080, 1, 0, -0.42f, 0.48f, 0.06f, 0xFF40B0A0, 0, "POV", 0xF0FFFFFF},
 };
 inline constexpr int kButtonCount = (int)(sizeof(kButtons) / sizeof(kButtons[0]));
 
@@ -71,12 +73,26 @@ inline void move_stick(float fx, float fy, float aspect, float *sx, float *sy) {
     if (l > 1) { *sx /= l; *sy /= l; }
 }
 
+// Cancel the game's right-stick deadzone in the output, so a small push
+// already turns the camera instead of being ignored.
+inline void cancel_look_deadzone(float *x, float *y) {
+    float l = std::sqrt(*x * *x + *y * *y);
+    if (l > kLookMin) {
+        float m = kLookDeadzone + (1 - kLookDeadzone) * (l > 1 ? 1 : l);
+        *x = *x / l * m;
+        *y = *y / l * m;
+    } else {
+        *x = *y = 0;
+    }
+}
+
 // Fixed-base camera stick: up is +1 (the game's forward).
 inline void look_stick(float fx, float fy, float aspect, float *rx, float *ry) {
     *rx = (fx - kLookX) * aspect / kLookR;
     *ry = -(fy - kLookY) / kLookR;
     float l = std::sqrt(*rx * *rx + *ry * *ry);
     if (l > 1) { *rx /= l; *ry /= l; }
+    cancel_look_deadzone(rx, ry);
 }
 
 // One drag-camera frame: emit at most a full stick from the pending travel,
@@ -89,14 +105,7 @@ inline void camera_step(float *pending_x, float *pending_y, float *out_x, float 
     *pending_y = (*pending_y - ry) * kLookDecay;
     if (std::fabs(*pending_x) < 0.01f) *pending_x = 0;
     if (std::fabs(*pending_y) < 0.01f) *pending_y = 0;
-    float l = std::sqrt(rx * rx + ry * ry);
-    if (l > kLookMin) {
-        float m = kLookDeadzone + (1 - kLookDeadzone) * (l > 1 ? 1 : l);
-        rx = rx / l * m;
-        ry = ry / l * m;
-    } else {
-        rx = ry = 0;
-    }
+    cancel_look_deadzone(&rx, &ry);
     *out_x = rx;
     *out_y = ry;
 }

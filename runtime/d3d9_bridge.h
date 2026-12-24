@@ -9,6 +9,7 @@ extern "C" {
 }
 #include "d3d9_ifaces.h"
 #include "com_registry.h"
+#include "gles_bridge.h"
 
 // Guest COM objects: { vtable, host id }, vtables are arrays of thunks.
 void com_register_iface(int iface, const char *name, const ShimFn *fns, int n);

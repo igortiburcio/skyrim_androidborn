@@ -476,13 +476,25 @@ int main(int argc, char **argv) {
             char logp[1100], prevp[1100];
             mkdir(base, 0777);
             mkdir(g_save_dir, 0777);
-            snprintf(logp, sizeof logp, "%s/log.txt", base);
-            /* Keep the run that just died: a fatal error writes its reason to
-             * the log, and the log used to be replaced before anyone could
-             * read it. log.prev.txt is what Export logs picks up. */
-            snprintf(prevp, sizeof prevp, "%s/log.prev.txt", base);
-            rename(logp, prevp);
-            if (freopen(logp, "w", stderr)) setvbuf(stderr, NULL, _IOLBF, 0);
+            const char *early = getenv("LB_LOG_PATH");
+            int opened = 0;
+            if (early && *early) {
+                /* The Android launcher opened and rotated the log before the
+                 * native libraries loaded; keep its lines and append ours. */
+                if (freopen(early, "a", stderr)) {
+                    setvbuf(stderr, NULL, _IOLBF, 0);
+                    opened = 1;
+                }
+            }
+            if (!opened) {
+                snprintf(logp, sizeof logp, "%s/log.txt", base);
+                /* Keep the run that just died: a fatal error writes its reason to
+                 * the log, and the log used to be replaced before anyone could
+                 * read it. log.prev.txt is what Export logs picks up. */
+                snprintf(prevp, sizeof prevp, "%s/log.prev.txt", base);
+                rename(logp, prevp);
+                if (freopen(logp, "w", stderr)) setvbuf(stderr, NULL, _IOLBF, 0);
+            }
             if (!env) g_log_level = 1;
         }
         argc = 1;  /* consumed */
@@ -547,6 +559,8 @@ int main(int argc, char **argv) {
         if (access(sw, F_OK) == 0) setenv("LB_DEVICELOCK", "1", 1);
         snprintf(sw, sizeof sw, "%s/noasync.txt", g_save_dir);
         if (access(sw, F_OK) == 0) setenv("LB_NOASYNC", "1", 1);
+        snprintf(sw, sizeof sw, "%s/bilinear.txt", g_save_dir);
+        if (access(sw, F_OK) == 0) setenv("LB_BILINEAR", "1", 1);
     }
     /* The custom Vulkan driver must be installed before dxvk creates its
      * instance (the first Direct3DCreate9). */
@@ -557,8 +571,23 @@ int main(int argc, char **argv) {
 #ifdef GAME_MARVEL
     { extern void port_restore_defaults(void); port_restore_defaults(); }
 #endif
+    {   /* SDL audio driver choice from the launcher: default, OpenSL ES or AAudio */
+        char path[1100];
+        snprintf(path, sizeof path, "%s/audio_driver.txt", g_save_dir);
+        FILE *f = fopen(path, "r");
+        if (f) {
+            char name[32] = "";
+            if (fscanf(f, "%31s", name) == 1 && strcmp(name, "default")) {
+                setenv("SDL_AUDIODRIVER", name, 1);
+                LOG("audio driver: %s", name);
+            }
+            fclose(f);
+        }
+    }
+    { extern void renderer_init(void); renderer_init(); }
     extern void platform_init(void);
     platform_init();
+    { extern void perf_hint_start(void); perf_hint_start(); }
 #ifdef GAME_SKYRIM
     {
         extern void skyrim_seed_prefs(int, int);
@@ -570,6 +599,10 @@ int main(int argc, char **argv) {
 #endif
     CPU *c = rt_new_cpu();
     rt_thread_init(c);
+#ifdef GAME_SKYRIM
+    { extern void skse_set_cpu(CPU *); extern void skse_scan_plugins(void);
+      skse_set_cpu(c); skse_scan_plugins(); }
+#endif
     { extern void prof_start(void); prof_start(); }
     if (argc > 4 && !strcmp(argv[3], "--bink-test")) return bink_test(c, argv[4], argc > 5 ? argv[5] : ".");
     /* DLLs first so the exe's imports bind to their exports */

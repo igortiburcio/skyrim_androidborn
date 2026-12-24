@@ -34,4 +34,5 @@ target_include_directories(main PRIVATE ${FFMPEG}/include)
 target_link_libraries(main PRIVATE SDL2 dxvk_d3d9 adrenotools
     ${FFMPEG}/lib/arm64-v8a/libavcodec.a
     ${FFMPEG}/lib/arm64-v8a/libavutil.a
-    m $<$<BOOL:${ANDROID}>:log> $<$<BOOL:${ANDROID}>:android>)
+    m $<$<BOOL:${ANDROID}>:log> $<$<BOOL:${ANDROID}>:android>
+    $<$<BOOL:${ANDROID}>:GLESv2> $<$<BOOL:${ANDROID}>:GLESv3> $<$<BOOL:${ANDROID}>:EGL>)

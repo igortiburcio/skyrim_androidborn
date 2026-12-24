@@ -447,16 +447,20 @@ def main():
                     for op in i.operands:
                         if op.type == x86.X86_OP_IMM and in_text(op.imm & 0xFFFFFFFF):
                             targets.add(op.imm & 0xFFFFFFFF)
-        work = deque(sorted(targets - set(funcs) - bad_starts))
+        # Direct call targets are real entry points: retry even a start that
+        # an earlier data-root scan rejected (jump tables discovered later
+        # can make it decode cleanly now).
+        work = deque(sorted(targets - set(funcs)))
         added = 0
         while work:
             f = work.popleft()
-            if f in funcs or f in bad_starts:
+            if f in funcs:
                 continue
             blocks, calls = explore_function(f)
             if blocks is None:
                 bad_starts.add(f)
                 continue
+            bad_starts.discard(f)
             funcs[f] = blocks
             added += 1
             for c in calls:

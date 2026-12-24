@@ -106,6 +106,7 @@ static void tex_census(const char *kind, uint32_t w, uint32_t h, uint32_t levels
 
 void B_IDirect3DDevice9_CreateTexture(CPU *c) {
     auto *d = (IDirect3DDevice9 *)com_host(ARG(0));
+    if (gles_bridge_enabled()) gles_bridge_note("IDirect3DDevice9::CreateTexture", c);
     D3DFORMAT fmt = (D3DFORMAT)ARG(5);
     bool emu = is_dxt(fmt) && bc_emulating_dev(d);
     IDirect3DTexture9 *t = nullptr;
@@ -118,6 +119,8 @@ void B_IDirect3DDevice9_CreateTexture(CPU *c) {
         bc_forget(t);
         tex_watch_forget(t);
         tex_watch_create(t, ARG(1), ARG(2), fmt, ARG(6), ARG(3));
+        if (gles_bridge_enabled())
+            gles_bridge_texture(t, ARG(1), ARG(2), (uint32_t)fmt, ARG(6), ARG(3));
     }
     if (SUCCEEDED(hr) && emu) {
         std::lock_guard<std::mutex> l(g_bc_lock);
@@ -140,6 +143,8 @@ void B_IDirect3DDevice9_CreateCubeTexture(CPU *c) {
         std::lock_guard<std::mutex> l(g_bc_lock);
         g_tex[t] = BcTex{fmt};
     }
+    if (SUCCEEDED(hr) && gles_bridge_enabled())
+        gles_bridge_cube_texture(t, ARG(1), (uint32_t)fmt);
     if (ARG(6)) M32(ARG(6)) = SUCCEEDED(hr) ? d3d9_wrap(t, IFACE_IDirect3DCubeTexture9) : 0;
     RET(hr, 8);
 }
@@ -199,6 +204,7 @@ void B_IDirect3DTexture9_GetSurfaceLevel(CPU *c) {
         std::lock_guard<std::mutex> l(g_bc_lock);
         g_surf[s] = BcSurf{t, ARG(1)};
     }
+    if (SUCCEEDED(hr) && s && gles_bridge_enabled()) gles_bridge_surface_owner(s, t, ARG(1));
     if (ARG(2)) M32(ARG(2)) = SUCCEEDED(hr) ? d3d9_wrap(s, IFACE_IDirect3DSurface9) : 0;
     RET(hr, 3);
 }
@@ -211,6 +217,8 @@ void B_IDirect3DCubeTexture9_GetCubeMapSurface(CPU *c) {
         std::lock_guard<std::mutex> l(g_bc_lock);
         g_surf[s] = BcSurf{t, ARG(1) << 16 | ARG(2)};
     }
+    if (SUCCEEDED(hr) && s && gles_bridge_enabled())
+        gles_bridge_surface_owner(s, t, (ARG(1) << 16) | ARG(2));
     if (ARG(3)) M32(ARG(3)) = SUCCEEDED(hr) ? d3d9_wrap(s, IFACE_IDirect3DSurface9) : 0;
     RET(hr, 4);
 }

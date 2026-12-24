@@ -20,6 +20,13 @@ bool bc_surface_target(void *surf, void **tex, uint32_t *sub);
 #include <vector>
 #include <map>
 
+extern "C" bool frame_gen_active(void);
+extern bool checkerboard_apply(IDirect3DDevice9 *);
+extern void checkerboard_reset(void);
+extern "C" HRESULT frame_gen_present(IDirect3DDevice9 *, const RECT *, const RECT *,
+                                     const RECT *, HWND, const RGNDATA *, DWORD);
+extern "C" void frame_gen_reset(void);
+
 // ---------------------------------------------------------------- registry
 void com_register_iface(int iface, const char *name, const ShimFn *fns, int n) {
     uint32_t vt = gmalloc(4 * n);
@@ -301,6 +308,7 @@ void B_IDirect3D9_CreateDevice(CPU *c) {
     rt_host_affinity_end();
     pp_to_guest(&pp, ARG(5));
     if (SUCCEEDED(hr)) { g_bb_w = pp.BackBufferWidth; g_bb_h = pp.BackBufferHeight; }
+    if (SUCCEEDED(hr)) gles_bridge_device(dev, pp.BackBufferWidth, pp.BackBufferHeight, (uint32_t)pp.BackBufferFormat);
     if (SUCCEEDED(hr)) { extern void hud_screen_device(IDirect3DDevice9 *); hud_screen_device(dev); }
     if (ARG(6)) M32(ARG(6)) = SUCCEEDED(hr) ? d3d9_wrap(dev, IFACE_IDirect3DDevice9) : 0;
     LOG("CreateDevice -> %08x", (uint32_t)hr);
@@ -337,10 +345,13 @@ void B_IDirect3DDevice9_Reset(CPU *c) {
     pp_from_guest(ARG(1), &pp);
     { extern void hud_screen_reset(void); hud_screen_reset(); }
     rt_host_affinity_begin();
+    frame_gen_reset();
+    checkerboard_reset();
     HRESULT hr = d->Reset(&pp);
     rt_host_affinity_end();
     pp_to_guest(&pp, ARG(1));
     if (SUCCEEDED(hr)) { g_bb_w = pp.BackBufferWidth; g_bb_h = pp.BackBufferHeight; }
+    if (SUCCEEDED(hr)) gles_bridge_device(d, pp.BackBufferWidth, pp.BackBufferHeight, (uint32_t)pp.BackBufferFormat);
     LOG("Reset %ux%u -> %08x", pp.BackBufferWidth, pp.BackBufferHeight, (uint32_t)hr);
     RET(hr, 2);
 }
@@ -407,6 +418,7 @@ static void apply_teofis() {
 
 void B_IDirect3DDevice9_Present(CPU *c) {
     auto *d = (IDirect3DDevice9 *)com_host(ARG(0));
+    if (gles_bridge_enabled()) gles_bridge_note("IDirect3DDevice9::Present", c);
     apply_teofis();
     if (g_trace_from < 0) {
         const char *e = getenv("LB_D3DTRACE");
@@ -416,15 +428,58 @@ void B_IDirect3DDevice9_Present(CPU *c) {
     g_frame++;
     g_d3d_trace = g_frame >= g_trace_from && g_frame <= g_trace_to;
     if (g_d3d_trace) fprintf(stderr, "D3D %d Present\n", g_frame);
+    int gles_mode = gles_bridge_prepare_frame(d);
     extern void touch_draw(IDirect3DDevice9 *d);
     touch_draw(d);
     { extern void hud_screen_present(IDirect3DDevice9 *); hud_screen_present(d); }
-    RECT vr = view_rect();
-    const RECT *dst = ARG(2) ? (const RECT *)GPTR(ARG(2)) : (vr.left || vr.top) ? &vr : nullptr;
-    HRESULT hr = d->Present((const RECT *)GPTR(ARG(1)), dst, nullptr, (const RGNDATA *)GPTR(ARG(4)));
+    int gles_direct = 0;
+    if (gles_mode == 1) {
+        gles_direct = gles_bridge_finish_present(gles_mode);
+        if (!gles_direct) gles_mode = 0;
+    }
+    if (!gles_direct && gles_mode != 2) checkerboard_apply(d);
+    HRESULT hr = D3D_OK;
+    if (!gles_direct) {
+        RECT vr = view_rect();
+        const RECT *dst = ARG(2) ? (const RECT *)GPTR(ARG(2)) : (vr.left || vr.top) ? &vr : nullptr;
+        if (frame_gen_active())
+            hr = frame_gen_present(d, (const RECT *)GPTR(ARG(1)), dst, nullptr,
+                                   (HWND)platform_window(), (const RGNDATA *)GPTR(ARG(4)), 0);
+        else
+            hr = d->Present((const RECT *)GPTR(ARG(1)), dst, nullptr, (const RGNDATA *)GPTR(ARG(4)));
+    }
     platform_present_hook();
     bisect_present();
     RET(hr, 5);
+}
+
+/* Bilinear filtering option: override the sampler states the game sets so
+ * textures use linear filtering inside one mip and no anisotropic filtering.
+ * The switch is read once from LB_BILINEAR (main.c maps save/bilinear.txt). */
+static int g_bilinear = -1;
+static int bilinear_on() {
+    if (g_bilinear < 0) {
+        const char *e = getenv("LB_BILINEAR");
+        g_bilinear = e && *e && strcmp(e, "0") != 0;
+    }
+    return g_bilinear;
+}
+
+void B_IDirect3DDevice9_SetSamplerState(CPU *c) {
+    auto *d = (IDirect3DDevice9 *)com_host(ARG(0));
+    uint32_t sampler = ARG(1), state = ARG(2), value = ARG(3);
+    if (g_d3d_trace) d3d_trace(c, "IDirect3DDevice9::SetSamplerState", 3);
+    if (bilinear_on()) {
+        switch (state) {
+        case D3DSAMP_MINFILTER:
+        case D3DSAMP_MAGFILTER: value = D3DTEXF_LINEAR; break;
+        case D3DSAMP_MIPFILTER: value = D3DTEXF_POINT; break;
+        case D3DSAMP_MAXANISOTROPY: value = 1; break;
+        default: break;
+        }
+    }
+    HRESULT hr = d->SetSamplerState(sampler, (D3DSAMPLERSTATETYPE)state, value);
+    RET((uint32_t)hr, 4);
 }
 
 void B_IDirect3DDevice9_GetNPatchMode(CPU *c) {
@@ -472,6 +527,7 @@ void B_IDirect3DDevice9_UpdateTexture(CPU *c) {
     auto *src = (IDirect3DBaseTexture9 *)com_host(ARG(1));
     auto *dst = (IDirect3DBaseTexture9 *)com_host(ARG(2));
     shadow_flush(src);
+    if (gles_bridge_enabled()) gles_bridge_note("IDirect3DDevice9::UpdateTexture", c);
     RET(dev->UpdateTexture(src, dst), 3);
 }
 
@@ -480,7 +536,27 @@ void B_IDirect3DDevice9_UpdateSurface(CPU *c) {
     auto *src = (IDirect3DSurface9 *)com_host(ARG(1));
     auto *dst = (IDirect3DSurface9 *)com_host(ARG(3));
     shadow_flush(src);
+    if (gles_bridge_enabled()) gles_bridge_note("IDirect3DDevice9::UpdateSurface", c);
     RET(dev->UpdateSurface(src, (const RECT *)GPTR(ARG(2)), dst, (const POINT *)GPTR(ARG(4))), 5);
+}
+
+void B_IDirect3DDevice9_ProcessVertices(CPU *c) {
+    auto *dev = (IDirect3DDevice9 *)com_host(ARG(0));
+    auto *dst = (IDirect3DVertexBuffer9 *)com_host(ARG(4));
+    auto *decl = (IDirect3DVertexDeclaration9 *)com_host(ARG(5));
+    HRESULT hr = dev->ProcessVertices(ARG(1), ARG(2), ARG(3), dst, decl, ARG(6));
+    if (SUCCEEDED(hr) && dst && gles_bridge_enabled()) {
+        D3DVERTEXBUFFER_DESC vd;
+        void *bits = nullptr;
+        if (SUCCEEDED(dst->GetDesc(&vd)) &&
+            SUCCEEDED(dst->Lock(0, 0, &bits, D3DLOCK_READONLY)) && bits) {
+            gles_bridge_buffer_readback(dst, (const uint8_t *)bits, vd.Size);
+            dst->Unlock();
+        } else {
+            gles_bridge_buffer_readback(dst, nullptr, 0);
+        }
+    }
+    RET(hr, 7);
 }
 
 // ---------------------------------------------------------------- locks
@@ -541,7 +617,11 @@ bool shadow_end(void *obj, uint32_t sub) {
         if (v.empty()) g_shadows.erase(it);
     }
     if (!(s.flags & D3DLOCK_READONLY)) memcpy(s.host, MEM + s.guest, s.size);
-    if (!(s.flags & D3DLOCK_READONLY)) tex_watch_unlock(s.owner, sub, (uint8_t *)s.host, s.size);
+    if (!(s.flags & D3DLOCK_READONLY)) {
+        tex_watch_unlock(s.owner, sub, (uint8_t *)s.host, s.size);
+        if (gles_bridge_enabled())
+            gles_bridge_texture_upload(obj, sub, (const uint8_t *)s.host, s.size);
+    }
     if (!s.persist) gfree(s.guest);
     return true;
 }
@@ -572,13 +652,21 @@ uint32_t buffer_shadow(void *obj, uint32_t total, uint32_t off, void *hostbits, 
 
 // Pushes guest-side writes made since the last unlock into the host object.
 void shadow_flush(void *obj) {
-    std::vector<std::pair<const uint8_t *, std::function<void(const uint8_t *)>>> todo;
+    struct Todo { void *object; uint32_t sub; const uint8_t *data; size_t size;
+                  std::function<void(const uint8_t *)> upload; };
+    std::vector<Todo> todo;
     {
         std::lock_guard<std::mutex> l(g_shadow_lock);
         for (auto &kv : g_persist)
-            if (kv.first.first == obj && !g_shadows.count(kv.first)) todo.push_back({MEM + kv.second.guest, kv.second.upload});
+            if (kv.first.first == obj && !g_shadows.count(kv.first))
+                todo.push_back({kv.first.first, kv.first.second, MEM + kv.second.guest,
+                                kv.second.size, kv.second.upload});
     }
-    for (auto &t : todo) t.second(t.first);
+    for (auto &t : todo) {
+        t.upload(t.data);
+        if (gles_bridge_enabled())
+            gles_bridge_texture_upload(t.object, t.sub, t.data, t.size);
+    }
 }
 
 void shadow_forget(void *obj) {
@@ -670,6 +758,11 @@ void B_IDirect3DSurface9_LockRect(CPU *c) {
     D3DLOCKED_RECT lr;
     hr = s->LockRect(&lr, r, ARG(3));
     size_t bytes = rect_bytes(desc, nullptr, lr.Pitch);
+    if (SUCCEEDED(hr) && gles_bridge_enabled()) {
+        RECT rr = r ? *r : RECT{0, 0, (LONG)desc.Width, (LONG)desc.Height};
+        gles_bridge_surface_lock(s, rr.left, rr.top, (uint32_t)(rr.right - rr.left),
+                                 (uint32_t)(rr.bottom - rr.top), (uint32_t)lr.Pitch);
+    }
     lock_rect_common(c, s, 0, desc, hr, lr, r, ARG(3), ARG(1), [s, bytes](const uint8_t *src) {
         D3DLOCKED_RECT l2;
         if (SUCCEEDED(s->LockRect(&l2, nullptr, 0))) {
@@ -701,6 +794,11 @@ void B_IDirect3DTexture9_LockRect(CPU *c) {
     D3DLOCKED_RECT lr;
     hr = t->LockRect(level, &lr, r, ARG(4));
     size_t bytes = rect_bytes(desc, nullptr, lr.Pitch);
+    if (SUCCEEDED(hr) && gles_bridge_enabled()) {
+        RECT rr = r ? *r : RECT{0, 0, (LONG)desc.Width, (LONG)desc.Height};
+        gles_bridge_texture_lock(t, level, rr.left, rr.top, (uint32_t)(rr.right - rr.left),
+                                 (uint32_t)(rr.bottom - rr.top), (uint32_t)lr.Pitch);
+    }
     lock_rect_common(c, t, level, desc, hr, lr, r, ARG(4), ARG(2), [t, level, bytes](const uint8_t *src) {
         D3DLOCKED_RECT l2;
         if (SUCCEEDED(t->LockRect(level, &l2, nullptr, 0))) {
@@ -730,6 +828,12 @@ void B_IDirect3DCubeTexture9_LockRect(CPU *c) {
         RET(hr, 6);
     D3DLOCKED_RECT lr;
     hr = t->LockRect((D3DCUBEMAP_FACES)face, level, &lr, r, ARG(5));
+    if (SUCCEEDED(hr) && gles_bridge_enabled()) {
+        RECT rr = r ? *r : RECT{0, 0, (LONG)desc.Width, (LONG)desc.Height};
+        gles_bridge_texture_lock(t, face << 16 | level, rr.left, rr.top,
+                                 (uint32_t)(rr.right - rr.left), (uint32_t)(rr.bottom - rr.top),
+                                 (uint32_t)lr.Pitch);
+    }
     lock_rect_common(c, t, face << 16 | level, desc, hr, lr, r, ARG(5), ARG(3));
     RET(hr, 6);
 }
@@ -759,6 +863,15 @@ void B_IDirect3DVolumeTexture9_LockBox(CPU *c) {
     D3DLOCKED_BOX lb;
     const D3DBOX *b = (const D3DBOX *)GPTR(ARG(3));
     HRESULT hr = t->LockBox(ARG(1), &lb, b, ARG(4));
+    if (SUCCEEDED(hr) && gles_bridge_enabled()) {
+        int32_t bx = b ? (int32_t)b->Left : 0, by = b ? (int32_t)b->Top : 0,
+                bz = b ? (int32_t)b->Front : 0;
+        uint32_t w = b ? (uint32_t)(b->Right - b->Left) : desc.Width;
+        uint32_t h = b ? (uint32_t)(b->Bottom - b->Top) : desc.Height;
+        uint32_t d = b ? (uint32_t)(b->Back - b->Front) : desc.Depth;
+        gles_bridge_volume_lock(t, ARG(1), bx, by, bz, w, h, d,
+                                (uint32_t)lb.RowPitch, (uint32_t)lb.SlicePitch);
+    }
     lock_box_common(t, ARG(1), desc, hr, lb, b, ARG(4), ARG(2));
     RET(hr, 5);
 }
@@ -787,7 +900,7 @@ void B_IDirect3DVolume9_UnlockBox(CPU *c) {
 }
 
 template <class B, class D>
-static void buffer_lock(CPU *c) {
+static void buffer_lock(CPU *c, int is_index) {
     auto *b = (B *)com_host(ARG(0));
     uint32_t off = ARG(1), size = ARG(2), flags = ARG(4);
     D desc;
@@ -798,6 +911,7 @@ static void buffer_lock(CPU *c) {
     HRESULT hr = b->Lock(off, size, &p, flags);
     if (FAILED(hr) || !p) { M32(ARG(3)) = 0; RET(hr, 5); }
     M32(ARG(3)) = buffer_shadow(b, desc.Size, off, p, size, flags);
+    if (gles_bridge_enabled()) gles_bridge_buffer(b, desc.Size, is_index);
     RET(hr, 5);
 }
 
@@ -805,12 +919,17 @@ template <class B>
 static void buffer_unlock(CPU *c) {
     auto *b = (B *)com_host(ARG(0));
     shadow_end(b, 0);
+    if (gles_bridge_enabled()) {
+        auto it = g_bufmirror.find(b);
+        if (it != g_bufmirror.end())
+            gles_bridge_buffer_upload(b, MEM + it->second.first, it->second.second);
+    }
     RET(b->Unlock(), 1);
 }
 
-void B_IDirect3DVertexBuffer9_Lock(CPU *c) { buffer_lock<IDirect3DVertexBuffer9, D3DVERTEXBUFFER_DESC>(c); }
+void B_IDirect3DVertexBuffer9_Lock(CPU *c) { buffer_lock<IDirect3DVertexBuffer9, D3DVERTEXBUFFER_DESC>(c, 0); }
 void B_IDirect3DVertexBuffer9_Unlock(CPU *c) { buffer_unlock<IDirect3DVertexBuffer9>(c); }
-void B_IDirect3DIndexBuffer9_Lock(CPU *c) { buffer_lock<IDirect3DIndexBuffer9, D3DINDEXBUFFER_DESC>(c); }
+void B_IDirect3DIndexBuffer9_Lock(CPU *c) { buffer_lock<IDirect3DIndexBuffer9, D3DINDEXBUFFER_DESC>(c, 1); }
 void B_IDirect3DIndexBuffer9_Unlock(CPU *c) { buffer_unlock<IDirect3DIndexBuffer9>(c); }
 
 // ---------------------------------------------------------------- misc
