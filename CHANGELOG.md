@@ -11,13 +11,19 @@ Skyrim Androidborn is a fork of
 [ttom795/Skyrim_Android](https://github.com/ttom795/Skyrim_Android), developed
 independently.
 
+## 1.2.2 — 2026-12-24
+
+The OpenGL ES 3 renderer now completes real game frames.
+
+### Fixes
+- [GLES rendering completes real game frames on multi-threaded devices — the Direct3D 9 stream, loaded textures and touch overlay appear together with automatic DXVK fallback kept] Shared EGL contexts, sampler texture lookup, render-target switching and per-context overlay state keep translated draws in sync while the active route stays opt-in.
+
 ## 1.2.1 — 2026-12-24
 
 Rare game actions that reached a missing native routine no longer stop the game.
 
 ### Fixes
 - [Six game routines missing from the native build are now compiled in — rare actions and scenes no longer close the game with a missing-code error] Every direct call is checked against the native function table so a missing routine is caught before release.
-- [GLES rendering completes real game frames on multi-threaded devices — the Direct3D 9 stream, loaded textures and touch overlay appear together with automatic DXVK fallback kept] Shared EGL contexts, sampler texture lookup, render-target switching and per-context overlay state keep translated draws in sync while the active route stays opt-in.
 - [All uncovered ranges of the game code are audited and classified — future builds catch missing code before players hit it] The report separates real code from data tables, strings and padding.
 
 ## 1.2.0 — 2026-12-19
