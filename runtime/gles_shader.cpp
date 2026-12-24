@@ -89,6 +89,8 @@ struct Ctx {
     bool use_a0 = false, use_aL = false, use_depth = false;
     bool use_int = false, use_bool = false, use_pred = false;
     bool pred_armed = false, pred_open = false;
+    int max_const = 0, max_int = 0, max_bool = 0;
+    bool rel_const = false;
 
     int indent = 0;
     int tmp_id = 0;
@@ -160,6 +162,7 @@ std::string literal_vec4(uint32_t bits[4]) {
 std::string const_value(Ctx &c, int num) {
     auto it = c.def_float.find(num);
     if (it != c.def_float.end()) return literal_vec4(const_cast<uint32_t *>(it->second.bits));
+    if (num + 1 > c.max_const) c.max_const = num + 1;
     return const_array(c) + "[" + std::to_string(num) + "]";
 }
 
@@ -167,6 +170,7 @@ std::string int_value(Ctx &c, int num, int comp) {
     auto it = c.def_int.find(num);
     if (it != c.def_int.end()) return std::to_string(it->second.v[comp & 3]);
     c.use_int = true;
+    if (num + 1 > c.max_int) c.max_int = num + 1;
     return int_array(c) + "[" + std::to_string(num) + "]." + "xyzw"[comp & 3];
 }
 
@@ -203,9 +207,10 @@ std::string reg_lvalue(Ctx &c, const Param &p, bool *ok) {
         return pixel_input_name(c, p.num);
     case RT_CONST:
         if (p.relative) {
-            c.use_a0 = true;
+            c.use_a0 = true; c.rel_const = true;
             return const_array(c) + "[int(a0.x) + " + std::to_string(p.num) + "]";
         }
+        if (p.num + 1 > c.max_const) c.max_const = p.num + 1;
         return const_array(c) + "[" + std::to_string(p.num) + "]";
     case RT_ADDR:
         /* Pixel texture registers share the numeric register type. */
@@ -267,9 +272,11 @@ std::string reg_lvalue(Ctx &c, const Param &p, bool *ok) {
         return "oDepth";
     case RT_CONSTINT:
         c.use_int = true;
+        if (p.num + 1 > c.max_int) c.max_int = p.num + 1;
         return int_array(c) + "[" + std::to_string(p.num) + "]";
     case RT_CONSTBOOL:
         c.use_bool = true;
+        if (p.num + 1 > c.max_bool) c.max_bool = p.num + 1;
         return bool_array(c) + "[" + std::to_string(p.num) + "]";
     case RT_LOOP:
         c.use_aL = true;
@@ -291,7 +298,7 @@ bool src_expr(Ctx &c, const Param &p, std::string *out) {
     std::string e;
     if (p.type == RT_CONST) {
         if (p.relative) {
-            c.use_a0 = true;
+            c.use_a0 = true; c.rel_const = true;
             e = const_array(c) + "[int(a0.x) + " + std::to_string(p.num) + "]";
         } else {
             e = const_value(c, p.num);
@@ -306,6 +313,7 @@ bool src_expr(Ctx &c, const Param &p, std::string *out) {
                      (double)it->second.v[2], (double)it->second.v[3]);
             e = b;
         } else {
+            if (p.num + 1 > c.max_int) c.max_int = p.num + 1;
             e = "vec4(" + int_array(c) + "[" + std::to_string(p.num) + "])";
         }
     } else if (p.type == RT_CONSTBOOL) {
@@ -313,8 +321,10 @@ bool src_expr(Ctx &c, const Param &p, std::string *out) {
         auto it = c.def_bool.find(p.num);
         if (it != c.def_bool.end())
             e = it->second ? "vec4(1.0)" : "vec4(0.0)";
-        else
+        else {
+            if (p.num + 1 > c.max_bool) c.max_bool = p.num + 1;
             e = "vec4(" + bool_array(c) + "[" + std::to_string(p.num) + "])";
+        }
     } else {
         bool ok = false;
         e = reg_lvalue(c, p, &ok);
@@ -957,14 +967,16 @@ bool translate(const uint32_t *tokens, size_t count, bool pixel, std::string *gl
     std::string out = "#version 300 es\nprecision highp float;\n";
     if (pixel) out += "precision highp int;\n";
     if (!pixel) {
-        out += "uniform vec4 c[256];\n";
-        out += "uniform ivec4 i[16];\n";
-        out += "uniform bvec4 b[16];\n";
+        if (c.rel_const || c.max_const > 0)
+            out += "uniform vec4 c[" + std::to_string(c.rel_const ? 256 : c.max_const) + "];\n";
+        if (c.max_int > 0) out += "uniform ivec4 i[" + std::to_string(c.max_int) + "];\n";
+        if (c.max_bool > 0) out += "uniform bvec4 b[" + std::to_string(c.max_bool) + "];\n";
         out += "uniform float uFlipY;\n";
     } else {
-        out += "uniform vec4 pc[256];\n";
-        out += "uniform ivec4 pi[16];\n";
-        out += "uniform bvec4 pb[16];\n";
+        if (c.rel_const || c.max_const > 0)
+            out += "uniform vec4 pc[" + std::to_string(c.rel_const ? 256 : c.max_const) + "];\n";
+        if (c.max_int > 0) out += "uniform ivec4 pi[" + std::to_string(c.max_int) + "];\n";
+        if (c.max_bool > 0) out += "uniform bvec4 pb[" + std::to_string(c.max_bool) + "];\n";
         out += "uniform int uAlphaTest;\nuniform int uAlphaFunc;\nuniform float uAlphaRef;\n";
     }
     for (int snum : c.samplers_used) {

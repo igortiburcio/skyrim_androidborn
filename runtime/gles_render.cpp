@@ -11,24 +11,91 @@ extern "C" int gles_backend_window_size(uint32_t *w, uint32_t *h);
 #ifdef __ANDROID__
 #include <GLES3/gl3.h>
 #include <GLES2/gl2ext.h>
+#include <EGL/egl.h>
 #endif
+#include <mutex>
+
+static std::recursive_mutex g_gles_mutex;
+extern "C" void gles_render_lock(void) { g_gles_mutex.lock(); }
+extern "C" void gles_render_unlock(void) { g_gles_mutex.unlock(); }
 
 namespace {
 #ifdef __ANDROID__
 struct Tex { GLuint id = 0; uint32_t w = 0, h = 0, depth = 3, kind = 1; };
-struct Target { GLuint fbo = 0, tex = 0, rbo = 0; uint32_t w = 0, h = 0; bool owns_tex = true; bool high_top = false; };
+struct Target {
+    GLuint tex = 0, rbo = 0;
+    uint32_t w = 0, h = 0;
+    bool owns_tex = true, high_top = false;
+    uint32_t gen = 0;
+    std::map<uintptr_t, std::pair<GLuint, uint32_t>> fbos; /* per EGL context */
+};
 struct Buf { GLuint id = 0; size_t bytes = 0; bool index = false; };
-GLuint g_prog, g_vao, g_vbo;
+GLuint g_prog, g_vbo;
 GLuint g_cb_prog;
 GLint g_cb_uTex = -1, g_cb_uFrame = -1;
 std::map<int, Buf> g_bufs;
 GLint g_uMVP, g_uTex, g_uFlipY;
-bool g_bound_high_top;
+thread_local bool g_bound_high_top;
 std::map<int, Tex> g_tex;
 std::map<int, Target> g_targets;
 std::map<GLuint, std::string> g_shader_src;
-int g_cur_target;
-int g_err;
+std::map<uintptr_t, GLuint> g_vaos;
+thread_local int g_cur_target;
+thread_local int g_err;
+
+static uintptr_t gl_ctx_key() { return (uintptr_t)eglGetCurrentContext(); }
+
+/* VAOs and FBOs are container objects and are not shared between shared EGL
+ * contexts, while textures, buffers and programs are. Each thread/context
+ * gets its own VAO and per-target FBO wrapper over the shared attachments. */
+static GLuint ctx_vao() {
+    uintptr_t k = gl_ctx_key();
+    auto it = g_vaos.find(k);
+    if (it != g_vaos.end() && it->second) return it->second;
+    GLuint v = 0;
+    glGenVertexArrays(1, &v);
+    g_vaos[k] = v;
+    return v;
+}
+
+static GLuint target_fbo(Target &t) {
+    uintptr_t k = gl_ctx_key();
+    auto it = t.fbos.find(k);
+    if (it != t.fbos.end() && it->second.first && it->second.second == t.gen) {
+        glBindFramebuffer(GL_FRAMEBUFFER, it->second.first);
+        return it->second.first;
+    }
+    if (it != t.fbos.end() && it->second.first)
+        glDeleteFramebuffers(1, &it->second.first);
+    GLuint fbo = 0;
+    glGenFramebuffers(1, &fbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, t.tex, 0);
+    if (t.rbo)
+        glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT,
+                                  GL_RENDERBUFFER, t.rbo);
+    GLenum st = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+    if (st != GL_FRAMEBUFFER_COMPLETE) {
+        static int bad_logs;
+        if (bad_logs++ < 20)
+            fprintf(stderr, "renderer: GLES3 target_fbo incomplete status=0x%x fbo=%u tex=%u rbo=%u ctx=%p\n",
+                    (unsigned)st, fbo, t.tex, t.rbo, (void *)k);
+    }
+    t.fbos[k] = std::make_pair(fbo, t.gen);
+    return fbo;
+}
+
+static GLenum prim_mode(uint32_t t) {
+    switch (t) {
+    case 1: return GL_POINTS;
+    case 2: return GL_LINES;
+    case 3: return GL_LINE_STRIP;
+    case 5: return GL_TRIANGLE_STRIP;
+    case 6: return GL_TRIANGLE_FAN;
+    default: return GL_TRIANGLES;
+    }
+}
+
 bool g_ready;
 
 const char *VSRC =
@@ -175,21 +242,15 @@ int gles_render_init(void) {
     g_uMVP = glGetUniformLocation(g_prog, "uMVP");
     g_uTex = glGetUniformLocation(g_prog, "uTex");
     g_uFlipY = glGetUniformLocation(g_prog, "uFlipY");
-    glGenVertexArrays(1, &g_vao);
     glGenBuffers(1, &g_vbo);
-    glBindVertexArray(g_vao);
     glBindBuffer(GL_ARRAY_BUFFER, g_vbo);
-    /* fullscreen quad: pos(3), uv(2) */
+    /* fullscreen quad: pos(3), uv(2); VAO attributes are bound per context at draw time. */
     const float quad[] = {
         -1,-1,0, 0,0,  1,-1,0, 1,0, -1,1,0, 0,1,
         -1, 1,0, 0,1,  1,-1,0, 1,0,  1,1,0, 1,1,
     };
     glBufferData(GL_ARRAY_BUFFER, sizeof quad, quad, GL_STATIC_DRAW);
-    glEnableVertexAttribArray(0);
-    glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 20, (void *)0);
-    glEnableVertexAttribArray(1);
-    glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 20, (void *)12);
-    glBindVertexArray(0);
+    glBindBuffer(GL_ARRAY_BUFFER, 0);
     g_cur_target = 0;
     g_ready = true;
     return 0;
@@ -200,8 +261,11 @@ int gles_render_init(void) {
 
 void gles_render_shutdown(void) {
 #ifdef __ANDROID__
+    uintptr_t ck = gl_ctx_key();
     for (auto &kv : g_targets) {
-        if (kv.second.fbo) glDeleteFramebuffers(1, &kv.second.fbo);
+        auto fit = kv.second.fbos.find(ck);
+        if (fit != kv.second.fbos.end() && fit->second.first)
+            glDeleteFramebuffers(1, &fit->second.first);
         if (kv.second.rbo) glDeleteRenderbuffers(1, &kv.second.rbo);
         if (kv.second.tex && kv.second.owns_tex) glDeleteTextures(1, &kv.second.tex);
     }
@@ -210,11 +274,13 @@ void gles_render_shutdown(void) {
     g_bufs.clear();
     for (auto &kv : g_tex) if (kv.second.id) glDeleteTextures(1, &kv.second.id);
     g_tex.clear();
+    for (auto &kv : g_vaos) if (kv.second) glDeleteVertexArrays(1, &kv.second);
+    g_vaos.clear();
     if (g_vbo) glDeleteBuffers(1, &g_vbo);
-    if (g_vao) glDeleteVertexArrays(1, &g_vao);
     if (g_prog) glDeleteProgram(g_prog);
     if (g_cb_prog) glDeleteProgram(g_cb_prog);
-    g_prog = g_vao = g_vbo = 0; g_cb_prog = 0; g_cb_uTex = g_cb_uFrame = -1;
+    g_shader_src.clear();
+    g_prog = g_vbo = 0; g_cb_prog = 0; g_cb_uTex = g_cb_uFrame = -1;
     g_uMVP = g_uTex = g_uFlipY = -1; g_bound_high_top = false;
     g_ready = false; g_cur_target = 0;
 #endif
@@ -544,7 +610,7 @@ int gles_render_set_mrt_targets(int primary_id, const int extra[3]) {
     if (!g_ready) { g_err = 3; return -1; }
     auto pi = g_targets.find(primary_id);
     if (pi == g_targets.end()) { g_err = 9; return -1; }
-    glBindFramebuffer(GL_FRAMEBUFFER, pi->second.fbo);
+    target_fbo(pi->second);
     GLenum bufs[4] = { GL_COLOR_ATTACHMENT0, GL_NONE, GL_NONE, GL_NONE };
     bool any = false;
     for (int s = 1; s < 4; s++) {
@@ -632,24 +698,28 @@ int gles_render_create_target(int id, uint32_t w, uint32_t h, uint32_t d3dfmt) {
     uint32_t glint, glfmt, gltype;
     if (!gles::map_color_format(d3dfmt, &glint, &glfmt, &gltype)) { g_err = 6; return -1; }
     Target &t = g_targets[id];
-    if (t.fbo) { glDeleteFramebuffers(1, &t.fbo); t.fbo = 0; }
-    if (t.tex) { glDeleteTextures(1, &t.tex); t.tex = 0; }
+    uintptr_t ck = gl_ctx_key();
+    auto fit = t.fbos.find(ck);
+    if (fit != t.fbos.end()) {
+        if (fit->second.first) glDeleteFramebuffers(1, &fit->second.first);
+        t.fbos.erase(fit);
+    }
+    if (t.tex && t.owns_tex) glDeleteTextures(1, &t.tex);
+    if (t.rbo) glDeleteRenderbuffers(1, &t.rbo);
+    t.tex = 0; t.rbo = 0; t.gen++;
     glGenTextures(1, &t.tex);
     glBindTexture(GL_TEXTURE_2D, t.tex);
     glTexImage2D(GL_TEXTURE_2D, 0, (GLint)glint, (GLsizei)w, (GLsizei)h, 0,
                  glfmt, gltype, nullptr);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-    glGenFramebuffers(1, &t.fbo);
-    glBindFramebuffer(GL_FRAMEBUFFER, t.fbo);
-    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, t.tex, 0);
     glGenRenderbuffers(1, &t.rbo);
     glBindRenderbuffer(GL_RENDERBUFFER, t.rbo);
     glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, (GLsizei)w, (GLsizei)h);
-    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, t.rbo);
+    t.w = w; t.h = h; t.high_top = (id == 100); t.owns_tex = true;
+    target_fbo(t);
     int ok = glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
-    t.w = w; t.h = h; t.high_top = (id == 100);
     if (!ok) { g_err = 8; return -1; }
     return 0;
 #else
@@ -663,7 +733,7 @@ int gles_render_bind_target(int id) {
     if (id == 0) { glBindFramebuffer(GL_FRAMEBUFFER, 0); g_cur_target = 0; g_bound_high_top = true; glFrontFace(GL_CCW); return 0; }
     auto it = g_targets.find(id);
     if (it == g_targets.end()) { g_err = 9; return -1; }
-    glBindFramebuffer(GL_FRAMEBUFFER, it->second.fbo);
+    target_fbo(it->second);
     g_cur_target = id;
     g_bound_high_top = it->second.high_top;
     glFrontFace(it->second.high_top ? GL_CCW : GL_CW);
@@ -747,7 +817,12 @@ int gles_render_draw_quad(int tex_id, const GlesState *st) {
     if (!tx) { g_err = 10; return -1; }
     glUseProgram(g_prog);
     if (g_uFlipY >= 0) glUniform1f(g_uFlipY, g_bound_high_top ? 1.0f : -1.0f);
-    glBindVertexArray(g_vao);
+    glBindVertexArray(ctx_vao());
+    glBindBuffer(GL_ARRAY_BUFFER, g_vbo);
+    glEnableVertexAttribArray(0);
+    glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 20, (void *)0);
+    glEnableVertexAttribArray(1);
+    glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 20, (void *)12);
     glViewport((GLint)st->viewport[0], (GLint)st->viewport[1],
                (GLsizei)st->viewport[2], (GLsizei)st->viewport[3]);
     if (st->scissor_test) {
@@ -764,7 +839,10 @@ int gles_render_draw_quad(int tex_id, const GlesState *st) {
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, (GLint)tex_wrap(st->wrap_t));
     glUniform1i(g_uTex, 0);
     glDrawArrays(GL_TRIANGLES, 0, 6);
+    glDisableVertexAttribArray(0);
+    glDisableVertexAttribArray(1);
     glBindVertexArray(0);
+    glBindBuffer(GL_ARRAY_BUFFER, 0);
     return 0;
 #else
     (void)tex_id; (void)st; g_err = 99; return -1;
@@ -789,7 +867,8 @@ int gles_render_upload_buffer(int id, int index_buffer, const void *data, size_t
 int gles_render_draw_indexed(int vb_id, int ib_id, uint32_t index_count,
                              uint32_t index_offset_bytes,
                              const GlesVertexElement *decl, int ndecl, int stride,
-                             int tex_id, uint32_t program, const GlesState *st) {
+                             int tex_id, uint32_t program, uint32_t prim_type,
+                             const GlesState *st) {
 #ifdef __ANDROID__
     if (!g_ready || !st || !decl || ndecl <= 0 || !index_count) { g_err = 3; return -1; }
     auto vb = g_bufs.find(vb_id), ib = g_bufs.find(ib_id);
@@ -798,7 +877,7 @@ int gles_render_draw_indexed(int vb_id, int ib_id, uint32_t index_count,
     if (!program && !tx) { g_err = 10; return -1; }
     GLuint prog = program ? program : g_prog;
     glUseProgram(prog);
-    glBindVertexArray(g_vao);  /* keeps the VAO declared in init, attributes rebound below */
+    glBindVertexArray(ctx_vao());  /* keeps the VAO declared in init, attributes rebound below */
     glBindBuffer(GL_ARRAY_BUFFER, vb->second.id);
     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ib->second.id);
     int used[16] = {0};
@@ -829,7 +908,7 @@ int gles_render_draw_indexed(int vb_id, int ib_id, uint32_t index_count,
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, (GLint)tex_filter(st->mag_filter));
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, (GLint)tex_wrap(st->wrap_s));
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, (GLint)tex_wrap(st->wrap_t));
-    glDrawElements(GL_TRIANGLES, (GLsizei)index_count, GL_UNSIGNED_SHORT,
+    glDrawElements(prim_mode(prim_type), (GLsizei)index_count, GL_UNSIGNED_SHORT,
                    (const void *)(uintptr_t)index_offset_bytes);
     for (int i = 0; i < 16; i++) if (used[i]) glDisableVertexAttribArray((GLuint)i);
     glBindVertexArray(0);
@@ -845,7 +924,8 @@ int gles_render_draw_indexed(int vb_id, int ib_id, uint32_t index_count,
 
 int gles_render_draw_arrays(int vb_id, uint32_t vertex_count,
                             const GlesVertexElement *decl, int ndecl, int stride,
-                            int tex_id, uint32_t program, const GlesState *st) {
+                            int tex_id, uint32_t program, uint32_t prim_type,
+                            const GlesState *st) {
 #ifdef __ANDROID__
     if (!g_ready || !st || !decl || ndecl <= 0 || !vertex_count) { g_err = 3; return -1; }
     auto vb = g_bufs.find(vb_id);
@@ -854,7 +934,7 @@ int gles_render_draw_arrays(int vb_id, uint32_t vertex_count,
     if (!program && !tx) { g_err = 10; return -1; }
     GLuint prog = program ? program : g_prog;
     glUseProgram(prog);
-    glBindVertexArray(g_vao);
+    glBindVertexArray(ctx_vao());
     glBindBuffer(GL_ARRAY_BUFFER, vb->second.id);
     int used[16] = {0};
     for (int i = 0; i < ndecl && i < 16; i++) {
@@ -886,7 +966,7 @@ int gles_render_draw_arrays(int vb_id, uint32_t vertex_count,
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, (GLint)tex_wrap(st->wrap_s));
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, (GLint)tex_wrap(st->wrap_t));
     }
-    glDrawArrays(GL_TRIANGLES, 0, (GLsizei)vertex_count);
+    glDrawArrays(prim_mode(prim_type), 0, (GLsizei)vertex_count);
     for (int i = 0; i < 16; i++) if (used[i]) glDisableVertexAttribArray((GLuint)i);
     glBindVertexArray(0);
     glBindBuffer(GL_ARRAY_BUFFER, 0);
@@ -903,20 +983,23 @@ int gles_render_create_target_from_texture(int id, int tex_id, uint32_t w, uint3
     auto ti = g_tex.find(tex_id);
     if (ti == g_tex.end() || !ti->second.id) { g_err = 10; return -1; }
     Target &t = g_targets[id];
-    if (t.fbo) { glDeleteFramebuffers(1, &t.fbo); t.fbo = 0; }
+    uintptr_t ck = gl_ctx_key();
+    auto fit = t.fbos.find(ck);
+    if (fit != t.fbos.end()) {
+        if (fit->second.first) glDeleteFramebuffers(1, &fit->second.first);
+        t.fbos.erase(fit);
+    }
     if (t.tex && t.owns_tex) glDeleteTextures(1, &t.tex);
+    if (t.rbo) glDeleteRenderbuffers(1, &t.rbo);
+    t.gen++;
     t.tex = ti->second.id;
     t.w = w; t.h = h;
     t.owns_tex = false;
     t.high_top = false;
-    glGenFramebuffers(1, &t.fbo);
-    glBindFramebuffer(GL_FRAMEBUFFER, t.fbo);
-    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, t.tex, 0);
-    if (t.rbo) { glDeleteRenderbuffers(1, &t.rbo); t.rbo = 0; }
     glGenRenderbuffers(1, &t.rbo);
     glBindRenderbuffer(GL_RENDERBUFFER, t.rbo);
     glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, (GLsizei)w, (GLsizei)h);
-    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, t.rbo);
+    target_fbo(t);
     int ok = glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
     if (!ok) { g_err = 8; return -1; }
@@ -986,7 +1069,8 @@ int gles_render_draw_indexed_streams(int ib_id, uint32_t index_count,
                                      uint32_t index_offset_bytes,
                                      const GlesVertexElement *decl, int ndecl,
                                      const GlesStreamBinding *streams, int nstreams,
-                                     int tex_id, uint32_t program, const GlesState *st) {
+                                     int tex_id, uint32_t program, uint32_t prim_type,
+                                     const GlesState *st) {
 #ifdef __ANDROID__
     if (!g_ready || !st || !decl || !streams || ndecl <= 0 || nstreams <= 0 || !index_count) {
         g_err = 3; return -1;
@@ -997,7 +1081,7 @@ int gles_render_draw_indexed_streams(int ib_id, uint32_t index_count,
     if (!program && !tx) { g_err = 10; return -1; }
     GLuint prog = program ? program : g_prog;
     glUseProgram(prog);
-    glBindVertexArray(g_vao);
+    glBindVertexArray(ctx_vao());
     int used[16];
     if (!bind_decl_streams(decl, ndecl, streams, nstreams, used)) { g_err = 15; return -1; }
     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ib->second.id);
@@ -1019,7 +1103,7 @@ int gles_render_draw_indexed_streams(int ib_id, uint32_t index_count,
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, (GLint)tex_wrap(st->wrap_s));
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, (GLint)tex_wrap(st->wrap_t));
     }
-    glDrawElements(GL_TRIANGLES, (GLsizei)index_count, GL_UNSIGNED_SHORT,
+    glDrawElements(prim_mode(prim_type), (GLsizei)index_count, GL_UNSIGNED_SHORT,
                    (const void *)(uintptr_t)index_offset_bytes);
     for (int i = 0; i < 16; i++) if (used[i]) glDisableVertexAttribArray((GLuint)i);
     glBindVertexArray(0);
@@ -1036,7 +1120,8 @@ int gles_render_draw_indexed_streams(int ib_id, uint32_t index_count,
 int gles_render_draw_arrays_streams(uint32_t vertex_count,
                                     const GlesVertexElement *decl, int ndecl,
                                     const GlesStreamBinding *streams, int nstreams,
-                                    int tex_id, uint32_t program, const GlesState *st) {
+                                    int tex_id, uint32_t program, uint32_t prim_type,
+                                    const GlesState *st) {
 #ifdef __ANDROID__
     if (!g_ready || !st || !decl || !streams || ndecl <= 0 || nstreams <= 0 || !vertex_count) {
         g_err = 3; return -1;
@@ -1045,7 +1130,7 @@ int gles_render_draw_arrays_streams(uint32_t vertex_count,
     if (!program && !tx) { g_err = 10; return -1; }
     GLuint prog = program ? program : g_prog;
     glUseProgram(prog);
-    glBindVertexArray(g_vao);
+    glBindVertexArray(ctx_vao());
     int used[16];
     if (!bind_decl_streams(decl, ndecl, streams, nstreams, used)) { g_err = 15; return -1; }
     glViewport((GLint)st->viewport[0], (GLint)st->viewport[1],
@@ -1066,7 +1151,7 @@ int gles_render_draw_arrays_streams(uint32_t vertex_count,
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, (GLint)tex_wrap(st->wrap_s));
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, (GLint)tex_wrap(st->wrap_t));
     }
-    glDrawArrays(GL_TRIANGLES, 0, (GLsizei)vertex_count);
+    glDrawArrays(prim_mode(prim_type), 0, (GLsizei)vertex_count);
     for (int i = 0; i < 16; i++) if (used[i]) glDisableVertexAttribArray((GLuint)i);
     glBindVertexArray(0);
     glBindBuffer(GL_ARRAY_BUFFER, 0);
@@ -1141,13 +1226,16 @@ int gles_render_program_samplers(uint32_t program, const int *tex_ids, const int
     glUseProgram((GLuint)program);
     if (count > 16) count = 16;
     for (int i = 0; i < count; i++) {
-        GLuint tid = tex_ids[i] > 0 ? (GLuint)tex_ids[i] : 0;
-        if (!tid) continue;
         int kind = kinds ? kinds[i] : 1;
         GLenum target = kind == 2 ? GL_TEXTURE_CUBE_MAP : kind == 3 ? GL_TEXTURE_3D : GL_TEXTURE_2D;
+        GLuint tid = 0;
+        if (tex_ids[i] > 0) {
+            auto ti = g_tex.find(tex_ids[i]);
+            if (ti != g_tex.end()) tid = ti->second.id;
+        }
         glActiveTexture(GL_TEXTURE0 + (GLenum)i);
         glBindTexture(target, tid);
-        if (st) {
+        if (tid && st) {
             glTexParameteri(target, GL_TEXTURE_MIN_FILTER, (GLint)tex_filter(st->min_filter));
             glTexParameteri(target, GL_TEXTURE_MAG_FILTER, (GLint)tex_filter(st->mag_filter));
             glTexParameteri(target, GL_TEXTURE_WRAP_S, (GLint)tex_wrap(st->wrap_s));
@@ -1213,8 +1301,9 @@ int gles_render_blit_rect(int src_id, int32_t sx0, int32_t sy0, int32_t sx1, int
     int32_t gdx0 = dx0, gdy0 = d.high_top ? dh - dy1 : dy0,
             gdx1 = dx1, gdy1 = d.high_top ? dh - dy0 : dy1;
     while (glGetError() != GL_NO_ERROR) {}
-    glBindFramebuffer(GL_READ_FRAMEBUFFER, s.fbo);
-    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, d.fbo);
+    GLuint sf = target_fbo(si->second), df = target_fbo(di->second);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, sf);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, df);
     glDisable(GL_SCISSOR_TEST);
     glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
     glBlitFramebuffer(gsx0, gsy0, gsx1, gsy1, gdx0, gdy0, gdx1, gdy1,
@@ -1235,7 +1324,7 @@ int gles_render_color_fill(int target_id, int32_t x0, int32_t y0, int32_t x1, in
     auto it = g_targets.find(target_id);
     if (it == g_targets.end()) { g_err = 9; return -1; }
     const Target &t = it->second;
-    glBindFramebuffer(GL_FRAMEBUFFER, t.fbo);
+    target_fbo(it->second);
     glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
     glDisable(GL_BLEND);
     glClearColor(((argb >> 16) & 0xFF) / 255.0f, ((argb >> 8) & 0xFF) / 255.0f,
@@ -1324,8 +1413,9 @@ int gles_render_copy_target(int dst_id, int src_id) {
     auto si = g_targets.find(src_id), di = g_targets.find(dst_id);
     if (si == g_targets.end() || di == g_targets.end()) { g_err = 9; return -1; }
     while (glGetError() != GL_NO_ERROR) {}
-    glBindFramebuffer(GL_READ_FRAMEBUFFER, si->second.fbo);
-    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, di->second.fbo);
+    GLuint sf = target_fbo(si->second), df = target_fbo(di->second);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, sf);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, df);
     glDisable(GL_SCISSOR_TEST);
     glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
     glBlitFramebuffer(0, 0, (GLint)si->second.w, (GLint)si->second.h,
@@ -1430,7 +1520,15 @@ int gles_render_present_composite(int cur_id, int prev_id, float prev_weight, in
     glBindVertexArray(0);
     glDeleteVertexArrays(1, &vao);
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
-    return glGetError() == GL_NO_ERROR ? 0 : -1;
+    GLenum pe = glGetError();
+    if (pe != GL_NO_ERROR) {
+        static int pbad;
+        if (pbad++ < 10)
+            fprintf(stderr, "renderer: GLES3 present composite error 0x%x cur=%d tex=%u ov=%u check=%d\n",
+                    (unsigned)pe, cur_id, ci->second.tex, overlay_tex, checkerboard);
+        return -1;
+    }
+    return 0;
 #else
     (void)cur_id; (void)prev_id; (void)prev_weight; (void)override_id;
     (void)checkerboard; (void)overlay_tex; g_err = 99; return -1;
@@ -1524,7 +1622,7 @@ int gles_render_read_target(int id, uint8_t *rgba) {
     if (!g_ready || !rgba) { g_err = 3; return -1; }
     auto it = g_targets.find(id);
     if (it == g_targets.end()) { g_err = 9; return -1; }
-    glBindFramebuffer(GL_FRAMEBUFFER, it->second.fbo);
+    target_fbo(it->second);
     glPixelStorei(GL_PACK_ALIGNMENT, 1);
     glFinish();
     glReadPixels(0, 0, (GLsizei)it->second.w, (GLsizei)it->second.h,
@@ -1535,6 +1633,7 @@ int gles_render_read_target(int id, uint8_t *rgba) {
     (void)id; (void)rgba; g_err = 99; return -1;
 #endif
 }
+
 
 int gles_render_last_error(void) {
 #ifdef __ANDROID__

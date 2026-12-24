@@ -35,6 +35,8 @@ typedef struct {
     uint8_t srgb_write;
 } GlesState;
 
+void gles_render_lock(void);
+void gles_render_unlock(void);
 int gles_render_init(void);
 void gles_render_shutdown(void);
 void gles_render_default_state(GlesState *s, uint32_t w, uint32_t h);
@@ -85,19 +87,23 @@ int gles_render_upload_buffer(int id, int index_buffer, const void *data, size_t
 int gles_render_draw_indexed(int vb_id, int ib_id, uint32_t index_count,
                              uint32_t index_offset_bytes,
                              const GlesVertexElement *decl, int ndecl, int stride,
-                             int tex_id, uint32_t program, const GlesState *st);
+                             int tex_id, uint32_t program, uint32_t prim_type,
+                             const GlesState *st);
 int gles_render_draw_arrays(int vb_id, uint32_t vertex_count,
                             const GlesVertexElement *decl, int ndecl, int stride,
-                            int tex_id, uint32_t program, const GlesState *st);
+                            int tex_id, uint32_t program, uint32_t prim_type,
+                            const GlesState *st);
 int gles_render_draw_indexed_streams(int ib_id, uint32_t index_count,
                                      uint32_t index_offset_bytes,
                                      const GlesVertexElement *decl, int ndecl,
                                      const GlesStreamBinding *streams, int nstreams,
-                                     int tex_id, uint32_t program, const GlesState *st);
+                                     int tex_id, uint32_t program, uint32_t prim_type,
+                                     const GlesState *st);
 int gles_render_draw_arrays_streams(uint32_t vertex_count,
                                     const GlesVertexElement *decl, int ndecl,
                                     const GlesStreamBinding *streams, int nstreams,
-                                    int tex_id, uint32_t program, const GlesState *st);
+                                    int tex_id, uint32_t program, uint32_t prim_type,
+                                    const GlesState *st);
 int gles_render_create_target_from_texture(int id, int tex_id, uint32_t w, uint32_t h);
 int gles_render_update_subtexture(int id, uint32_t d3dfmt, uint32_t x, uint32_t y,
                                   uint32_t w, uint32_t h, const uint8_t *data);

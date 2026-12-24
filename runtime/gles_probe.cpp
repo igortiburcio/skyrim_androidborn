@@ -11,6 +11,8 @@
 #include <cstring>
 #include <cstdio>
 #include <unistd.h>
+#include <sys/syscall.h>
+#include <pthread.h>
 #ifdef __ANDROID__
 #include <GLES3/gl3.h>
 #include <EGL/egl.h>
@@ -42,8 +44,23 @@ int renderer_choice(void) {
 static EGLDisplay g_egl_dpy = EGL_NO_DISPLAY;
 static EGLContext g_egl_ctx = EGL_NO_CONTEXT;
 static EGLSurface g_egl_surf = EGL_NO_SURFACE;
+static EGLConfig g_egl_cfg = nullptr;
+static EGLConfig g_egl_pbuf_cfg = nullptr;
 static ANativeWindow *g_egl_win;
 static bool g_gles_direct_ok;
+/* The EGL window surface belongs to the single thread that presents. Other
+ * threads (asset loading, worker draws) use contexts sharing GL objects with
+ * the window context and drawing into a 1x1 pbuffer. */
+static bool g_egl_window_owner_set;
+static pthread_t g_egl_window_owner;
+
+struct ThreadGles {
+    EGLContext worker_ctx = EGL_NO_CONTEXT;
+    EGLSurface worker_surf = EGL_NO_SURFACE;
+    bool worker_created = false;
+    bool window_current = false;
+};
+static thread_local ThreadGles t_gles;
 
 static void disable_gles_env(void) {
     setenv("LB_GLES_AVAILABLE", "0", 1);
@@ -109,7 +126,7 @@ static bool gles_selftest(void) {
     int glerr0 = (int)glGetError();
     int clr = layout_ok ? gles_render_clear(0xFF000000u, 1) : -1;
     int glerr1 = (int)glGetError();
-    int drw = (layout_ok && shader_ok) ? gles_render_draw_indexed(1, 2, 6, 0, decl, 2, 20, 1, 0, &st) : -1;
+    int drw = (layout_ok && shader_ok) ? gles_render_draw_indexed(1, 2, 6, 0, decl, 2, 20, 1, 0, 4, &st) : -1;
     int glerr2 = (int)glGetError();
     uint8_t px[4] = {0, 0, 0, 0};
     int rdc = (drw == 0) ? gles_render_read_pixel(4, 4, px) : -1;
@@ -162,14 +179,85 @@ static bool probe_gles3(void) {
 #endif
 }
 
+static bool gles_make_worker_current(void) {
+#ifdef __ANDROID__
+    if (!g_gles_direct_ok || g_egl_dpy == EGL_NO_DISPLAY || g_egl_ctx == EGL_NO_CONTEXT)
+        return false;
+    if (!t_gles.worker_created) {
+        EGLint cattr[] = { EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE };
+        EGLConfig cfg = g_egl_pbuf_cfg ? g_egl_pbuf_cfg : g_egl_cfg;
+        EGLContext c = eglCreateContext(g_egl_dpy, cfg, g_egl_ctx, cattr);
+        if (c == EGL_NO_CONTEXT) return false;
+        EGLint pattrs[] = { EGL_WIDTH, 1, EGL_HEIGHT, 1, EGL_NONE };
+        EGLSurface s = eglCreatePbufferSurface(g_egl_dpy, cfg, pattrs);
+        if (s == EGL_NO_SURFACE) {
+            s = EGL_NO_SURFACE;
+        }
+        t_gles.worker_ctx = c;
+        t_gles.worker_surf = s;
+        t_gles.worker_created = true;
+    }
+    EGLContext cur = eglGetCurrentContext();
+    if (cur != t_gles.worker_ctx) {
+        if (cur == g_egl_ctx && t_gles.window_current) {
+            if (g_egl_window_owner_set && pthread_equal(pthread_self(), g_egl_window_owner))
+                g_egl_window_owner_set = false;
+            t_gles.window_current = false;
+        }
+        if (!eglMakeCurrent(g_egl_dpy, t_gles.worker_surf, t_gles.worker_surf,
+                            t_gles.worker_ctx))
+            return false;
+    }
+    return true;
+#else
+    return false;
+#endif
+}
+
 extern "C" int gles_backend_make_current(void) {
+    return gles_make_worker_current() ? 0 : -1;
+}
+
+/* Presentation (default framebuffer 0) must run on the single EGL window
+ * surface context; the first thread that presents becomes its owner. */
+extern "C" int gles_backend_make_current_window(void) {
 #ifdef __ANDROID__
     if (!g_gles_direct_ok || g_egl_dpy == EGL_NO_DISPLAY || g_egl_ctx == EGL_NO_CONTEXT ||
         g_egl_surf == EGL_NO_SURFACE)
         return -1;
-    return eglMakeCurrent(g_egl_dpy, g_egl_surf, g_egl_surf, g_egl_ctx) == EGL_TRUE ? 0 : -1;
+    if (g_egl_window_owner_set) {
+        if (!pthread_equal(pthread_self(), g_egl_window_owner)) {
+            LOG("renderer: GLES present called from non-owner thread tid %ld",
+                (long)syscall(__NR_gettid));
+            return -1;
+        }
+    } else {
+        g_egl_window_owner = pthread_self();
+        g_egl_window_owner_set = true;
+    }
+    if (eglGetCurrentContext() != g_egl_ctx) {
+        if (!eglMakeCurrent(g_egl_dpy, g_egl_surf, g_egl_surf, g_egl_ctx)) {
+            LOG("renderer: EGL window context make current failed (%x)", (unsigned)eglGetError());
+            if (pthread_equal(pthread_self(), g_egl_window_owner)) g_egl_window_owner_set = false;
+            return -1;
+        }
+    }
+    t_gles.window_current = true;
+    return 0;
 #else
     return -1;
+#endif
+}
+
+extern "C" void gles_backend_release_window_current(void) {
+#ifdef __ANDROID__
+    if (!g_gles_direct_ok || g_egl_dpy == EGL_NO_DISPLAY) return;
+    if (g_egl_window_owner_set && pthread_equal(pthread_self(), g_egl_window_owner)) {
+        if (eglGetCurrentContext() == g_egl_ctx)
+            eglMakeCurrent(g_egl_dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+        g_egl_window_owner_set = false;
+        t_gles.window_current = false;
+    }
 #endif
 }
 
@@ -213,6 +301,18 @@ extern "C" int gles_backend_attach_window(void *sdl_window) {
     EGLint visual = 0;
     if (eglGetConfigAttrib(dpy, cfg, EGL_NATIVE_VISUAL_ID, &visual) && visual > 0)
         ANativeWindow_setBuffersGeometry(nw, 0, 0, visual);
+    EGLConfig pcfg = cfg;
+    {
+        EGLint pattrs[] = {
+            EGL_SURFACE_TYPE, EGL_PBUFFER_BIT,
+            EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT_KHR,
+            EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_ALPHA_SIZE, 8,
+            EGL_NONE
+        };
+        EGLConfig cand = nullptr;
+        EGLint pn = 0;
+        if (eglChooseConfig(dpy, pattrs, &cand, 1, &pn) && pn > 0) pcfg = cand;
+    }
     EGLint cattr[] = { EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE };
     EGLContext ctx = eglCreateContext(dpy, cfg, EGL_NO_CONTEXT, cattr);
     if (ctx == EGL_NO_CONTEXT) {
@@ -249,13 +349,20 @@ extern "C" int gles_backend_attach_window(void *sdl_window) {
         disable_gles_env();
         return -1;
     }
+    /* Release the window context from the init thread; the presenting thread
+     * claims it later and all other threads use shared worker contexts. */
+    eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+    t_gles = ThreadGles{};
     g_egl_dpy = dpy;
+    g_egl_cfg = cfg;
+    g_egl_pbuf_cfg = pcfg;
     g_egl_ctx = ctx;
     g_egl_surf = surf;
     g_egl_win = nw;
+    g_egl_window_owner_set = false;
     g_gles_direct_ok = true;
-    LOG("renderer: GLES3 direct window presentation attached (%s, %dx%d)",
-        ver, ANativeWindow_getWidth(nw), ANativeWindow_getHeight(nw));
+    LOG("renderer: GLES3 direct window presentation attached (%s, %dx%d, tid %ld)",
+        ver, ANativeWindow_getWidth(nw), ANativeWindow_getHeight(nw), (long)syscall(__NR_gettid));
     return 0;
 #else
     (void)sdl_window;
@@ -289,6 +396,7 @@ extern "C" int gles_backend_swap_buffers(void) {
 #ifdef __ANDROID__
     if (!g_gles_direct_ok || g_egl_dpy == EGL_NO_DISPLAY || g_egl_surf == EGL_NO_SURFACE)
         return -1;
+    if (gles_backend_make_current_window() != 0) return -1;
     if (eglSwapBuffers(g_egl_dpy, g_egl_surf) != EGL_TRUE) {
         LOG("renderer: EGL swap failed (%x)", (unsigned)eglGetError());
         return -1;
@@ -302,7 +410,8 @@ extern "C" int gles_backend_swap_buffers(void) {
 extern "C" void gles_backend_release_window(void) {
 #ifdef __ANDROID__
     if (!g_gles_direct_ok) return;
-    eglMakeCurrent(g_egl_dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+    if (g_egl_dpy != EGL_NO_DISPLAY)
+        eglMakeCurrent(g_egl_dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
     if (g_egl_surf != EGL_NO_SURFACE) eglDestroySurface(g_egl_dpy, g_egl_surf);
     if (g_egl_ctx != EGL_NO_CONTEXT) eglDestroyContext(g_egl_dpy, g_egl_ctx);
     if (g_egl_dpy != EGL_NO_DISPLAY) eglTerminate(g_egl_dpy);
@@ -310,6 +419,10 @@ extern "C" void gles_backend_release_window(void) {
     g_egl_ctx = EGL_NO_CONTEXT;
     g_egl_dpy = EGL_NO_DISPLAY;
     g_egl_win = nullptr;
+    g_egl_cfg = nullptr;
+    g_egl_pbuf_cfg = nullptr;
+    g_egl_window_owner_set = false;
+    t_gles = ThreadGles{};
     g_gles_direct_ok = false;
     LOG("renderer: GLES3 direct presentation released; DXVK can present to the game window");
 #endif

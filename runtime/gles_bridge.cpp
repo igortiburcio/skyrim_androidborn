@@ -1,4 +1,5 @@
 #include "gles_bridge.h"
+#include "gles_overlay.h"
 #include "gles_compat.h"
 #include "gles_shader.h"
 #include "gles_state.h"
@@ -13,10 +14,10 @@
 #include <string>
 #include <vector>
 #include <mutex>
-#include <unistd.h>
-#include <sys/syscall.h>
 
 extern "C" int gles_backend_make_current(void);
+extern "C" int gles_backend_make_current_window(void);
+extern "C" void gles_backend_release_window_current(void);
 extern "C" int gles_backend_direct_available(void);
 extern "C" int gles_backend_swap_buffers(void);
 extern "C" void gles_backend_release_window(void);
@@ -31,6 +32,10 @@ extern "C" void gles_overlay_reset_frame(void);
 extern "C" unsigned int gles_overlay_texture(void);
 
 namespace {
+struct GlesCallLock {
+    GlesCallLock() { gles_render_lock(); }
+    ~GlesCallLock() { gles_render_unlock(); }
+};
 int g_enabled = -1;
 uint64_t g_frames, g_draws, g_textures, g_shaders, g_shaders_ok, g_decl_count, g_states;
 std::set<std::string> g_missing;
@@ -52,7 +57,7 @@ std::map<void *, uint32_t> g_shmap;
 std::map<int, std::vector<GlesVertexElement>> g_decl_elems;
 std::map<int, void *> g_decl_host;
 std::map<int, void *> g_bind_tex;
-struct StreamInfo { int glid = 0; uint32_t offset = 0, stride = 0; };
+struct StreamInfo { int glid = 0; void *host = nullptr; uint32_t offset = 0, stride = 0; };
 std::map<int, StreamInfo> g_stream;
 std::map<void *, int> g_surf_targets;
 struct LockInfo { int32_t x, y; uint32_t w, h, pitch; bool valid; uint32_t slice = 0; uint32_t depth = 0; int32_t z = 0; };
@@ -118,6 +123,10 @@ bool active_ready() {
         LOG("gles bridge: active GLES resource/state/draw route enabled (%ux%u fmt %u, %s)",
             g_fb_w, g_fb_h, g_fb_fmt,
             gles_backend_direct_available() ? "direct window presentation" : "D3D backbuffer presentation");
+    }
+    if (g_active == 1 && gles_backend_make_current() != 0) {
+        route_fail("GLES thread context lost");
+        return false;
     }
     return g_active != 0;
 }
@@ -489,6 +498,9 @@ void bridge_buffer(void *host, uint32_t size, int index) {
     if (it != g_bufmap.end() && it->second.size == size) return;
     int id = g_next_buf++;
     g_bufmap[host] = BufMeta{id, size, index};
+    if (host == g_index_host && index) g_index_gl = id;
+    for (auto &kv : g_stream)
+        if (kv.second.host == host) kv.second.glid = id;
 }
 
 void bridge_buffer_upload(void *host, const uint8_t *data, size_t size) {
@@ -546,7 +558,6 @@ void bridge_created(int kind, void *host, void *data) {
         route_fail(b);
         return;
     }
-    if (!g_logged) LOG("gles bridge: shader create on tid %ld", (long)syscall(__NR_gettid));
     g_shmap[host] = sh;
 }
 
@@ -646,15 +657,26 @@ uint32_t active_program(bool *ok) {
     return prog;
 }
 
+bool prim_vertex_count(uint32_t type, uint32_t prim_count, uint32_t *verts) {
+    switch (type) {
+    case 1: *verts = prim_count; return true;                 /* D3DPT_POINTLIST */
+    case 2: *verts = prim_count * 2; return true;             /* D3DPT_LINELIST */
+    case 3: *verts = prim_count ? prim_count + 1 : 0; return true; /* D3DPT_LINESTRIP */
+    case 4: *verts = prim_count * 3; return true;             /* D3DPT_TRIANGLELIST */
+    case 5: case 6: *verts = prim_count ? prim_count + 2 : 0; return true; /* STRIP/FAN */
+    default: return false;
+    }
+}
+
 void draw_active_arrays(int vb_id, uint32_t vertex_count, const std::vector<GlesVertexElement> &decl,
-                        int stride, int tex, uint32_t program) {
+                        int stride, int tex, uint32_t program, uint32_t prim_type) {
     if (!active_ready() || !stride || decl.empty() || !vertex_count) {
         route_fail("draw arrays missing resources");
         return;
     }
     gles_render_bind_target(g_active_target);
     if (gles_render_draw_arrays(vb_id, vertex_count, decl.data(), (int)decl.size(),
-                                stride, tex, program, &g_state) == 0) {
+                                stride, tex, program, prim_type, &g_state) == 0) {
         g_gles_draws++; g_frame_draw_routed++;
     }
     else { g_gles_missing++; route_fail("active draw arrays"); }
@@ -764,9 +786,19 @@ void bridge_draw_indexed(CPU *c) {
     uint32_t prim = ARG(1);
     int32_t baseVertex = (int32_t)ARG(2);
     uint32_t primCount = ARG(6), startIndex = ARG(5);
-    if (prim != 4 || baseVertex != 0 || !g_index_gl || !g_cur_decl_id) {
+    if (!g_index_gl && g_index_host) {
+        auto iit = g_bufmap.find(g_index_host);
+        if (iit != g_bufmap.end()) g_index_gl = iit->second.id;
+    }
+    uint32_t verts = 0;
+    if (!prim_vertex_count(prim, primCount, &verts) || !g_index_gl || !g_cur_decl_id) {
         g_gles_missing++;
-        route_fail("draw stream subset");
+        char b[192];
+        snprintf(b, sizeof b,
+                 "draw stream subset type=%u base=%d prim=%u start=%u verts=%u idx=%d decl=%d host=%p frame=%llu",
+                 prim, baseVertex, primCount, startIndex, verts, g_index_gl, g_cur_decl_id,
+                 g_index_host, (unsigned long long)g_frames);
+        route_fail(b);
         return;
     }
     auto dit = g_decl_elems.find(g_cur_decl_id);
@@ -778,12 +810,17 @@ void bridge_draw_indexed(CPU *c) {
     GlesStreamBinding sb[16] = {};
     for (uint32_t ss = 0; ss <= max_stream; ss++) {
         auto sit = g_stream.find((int)ss);
+        if (sit != g_stream.end() && !sit->second.glid && sit->second.host) {
+            auto bit = g_bufmap.find(sit->second.host);
+            if (bit != g_bufmap.end()) sit->second.glid = bit->second.id;
+        }
         if (sit == g_stream.end() || !sit->second.glid || !sit->second.stride) {
             route_fail("missing vertex stream"); return;
         }
         sb[ss].vb_id = sit->second.glid;
         sb[ss].stride = sit->second.stride;
-        sb[ss].offset = sit->second.offset;
+        sb[ss].offset = (uint32_t)((int64_t)sit->second.offset +
+                                   (int64_t)baseVertex * (int64_t)sit->second.stride);
     }
     bool prog_ok = true;
     uint32_t prog = active_program(&prog_ok);
@@ -791,9 +828,9 @@ void bridge_draw_indexed(CPU *c) {
     int tex = prog ? 0 : texture_for_stage(0);
     if (!prog && !tex) { route_fail("draw texture 0"); return; }
     gles_render_bind_target(g_active_target);
-    if (gles_render_draw_indexed_streams(g_index_gl, primCount * 3, startIndex * 2,
+    if (gles_render_draw_indexed_streams(g_index_gl, verts, startIndex * 2,
                                          decl.data(), (int)decl.size(), sb,
-                                         (int)max_stream + 1, tex, prog, &g_state) == 0) {
+                                         (int)max_stream + 1, tex, prog, prim, &g_state) == 0) {
         g_gles_draws++; g_frame_draw_routed++;
     } else {
         g_gles_missing++;
@@ -828,7 +865,10 @@ void summary() {
 extern "C" int gles_bridge_enabled(void) { return enabled(); }
 
 extern "C" void gles_bridge_note(const char *method, CPU *c) {
+    GlesCallLock lock;
     if (!enabled() || !method) return;
+    if (gles_overlay_active()) return; /* touch overlay is mirrored by gles_overlay */
+    if (g_active == 1 && !active_ready()) return;
     if (strstr(method, "DrawRectPatch") || strstr(method, "DrawTriPatch")) return; /* host DXVK returns invalidcall */
     if (strstr(method, "UpdateTexture")) {
         if (!active_ready()) return;
@@ -979,15 +1019,21 @@ extern "C" void gles_bridge_note(const char *method, CPU *c) {
         if (strstr(m, "DrawIndexedPrimitiveUP")) {
             uint32_t type = ARG(1), numVerts = ARG(3), primCount = ARG(4),
                      idxPtr = ARG(5), idxFmt = ARG(6), vtxPtr = ARG(7), stride = ARG(8);
+            uint32_t verts = 0;
             std::vector<GlesVertexElement> decl; int fstride = 0;
-            if (type != 4 || idxFmt != 101 || !fvf_to_gles(g_fvf, decl, &fstride) ||
+            bool fvfok = fvf_to_gles(g_fvf, decl, &fstride);
+            if (!prim_vertex_count(type, primCount, &verts) || idxFmt != 101 || !fvfok ||
                 stride != (uint32_t)fstride || !safe_ptr(vtxPtr, numVerts * stride) ||
-                !safe_ptr(idxPtr, primCount * 3 * 2)) {
-                route_fail("DrawIndexedPrimitiveUP subset");
+                !safe_ptr(idxPtr, verts * 2)) {
+                char b[192];
+                snprintf(b, sizeof b,
+                         "DrawIndexedPrimitiveUP subset type=%u prim=%u verts=%u idxfmt=%u fvf=%x fvfok=%d fstride=%d stride=%u",
+                         type, primCount, verts, idxFmt, g_fvf, fvfok ? 1 : 0, fstride, stride);
+                route_fail(b);
                 return;
             }
             if (gles_render_upload_buffer(900001, 0, MEM + vtxPtr, (size_t)numVerts * stride) != 0 ||
-                gles_render_upload_buffer(900002, 1, MEM + idxPtr, (size_t)primCount * 3 * 2) != 0) {
+                gles_render_upload_buffer(900002, 1, MEM + idxPtr, (size_t)verts * 2) != 0) {
                 route_fail("PrimitiveUP upload"); return;
             }
             bool prog_ok = true;
@@ -996,21 +1042,27 @@ extern "C" void gles_bridge_note(const char *method, CPU *c) {
             int tex = prog ? 0 : texture_for_stage(0);
             if (!prog && !tex) { route_fail("PrimitiveUP texture"); return; }
             gles_render_bind_target(g_active_target);
-            if (gles_render_draw_indexed(900001, 900002, primCount * 3, 0, decl.data(),
-                                          (int)decl.size(), (int)stride, tex, prog, &g_state) == 0) {
+            if (gles_render_draw_indexed(900001, 900002, verts, 0, decl.data(),
+                                          (int)decl.size(), (int)stride, tex, prog, type, &g_state) == 0) {
                 g_gles_draws++; g_frame_draw_routed++;
             }
             else { g_gles_missing++; route_fail("DrawIndexedPrimitiveUP draw"); }
             return;
         }
         uint32_t type = ARG(1), primCount = ARG(2), vtxPtr = ARG(3), stride = ARG(4);
+        uint32_t verts = 0;
         std::vector<GlesVertexElement> decl; int fstride = 0;
-        if (type != 4 || !fvf_to_gles(g_fvf, decl, &fstride) || stride != (uint32_t)fstride ||
-            !safe_ptr(vtxPtr, primCount * 3 * stride)) {
-            route_fail("DrawPrimitiveUP subset");
+        bool fvfok = fvf_to_gles(g_fvf, decl, &fstride);
+        if (!prim_vertex_count(type, primCount, &verts) || !fvfok ||
+            stride != (uint32_t)fstride || !safe_ptr(vtxPtr, verts * stride)) {
+            char b[192];
+            snprintf(b, sizeof b,
+                     "DrawPrimitiveUP subset type=%u prim=%u verts=%u vtx=%x stride=%u fvf=%x fvfok=%d fstride=%d decl=%zu",
+                     type, primCount, verts, vtxPtr, stride, g_fvf, fvfok ? 1 : 0, fstride, decl.size());
+            route_fail(b);
             return;
         }
-        if (gles_render_upload_buffer(900001, 0, MEM + vtxPtr, (size_t)primCount * 3 * stride) != 0) {
+        if (gles_render_upload_buffer(900001, 0, MEM + vtxPtr, (size_t)verts * stride) != 0) {
             route_fail("DrawPrimitiveUP upload"); return;
         }
         bool prog_ok = true;
@@ -1018,16 +1070,20 @@ extern "C" void gles_bridge_note(const char *method, CPU *c) {
         if (!prog_ok) return;
         int tex = prog ? 0 : texture_for_stage(0);
         if (!prog && !tex) { route_fail("PrimitiveUP texture"); return; }
-        draw_active_arrays(900001, primCount * 3, decl, (int)stride, tex, prog);
+        draw_active_arrays(900001, verts, decl, (int)stride, tex, prog, type);
         return;
     }
     if (strstr(method, "DrawPrimitive")) {
         g_draws++; g_frame_draw_expected++;
         if (g_active != 1) return;
-        uint32_t type = ARG(1), startVertex = ARG(2), primCount = ARG(3);
+        uint32_t type = ARG(1), startVertex = ARG(2), primCount = ARG(3), verts = 0;
         auto st = g_stream.find(0);
-        if (type != 4 || st == g_stream.end() || !st->second.glid ||
-            g_cur_decl_id == 0 || !primCount) {
+        if (st != g_stream.end() && !st->second.glid && st->second.host) {
+            auto bit = g_bufmap.find(st->second.host);
+            if (bit != g_bufmap.end()) st->second.glid = bit->second.id;
+        }
+        if (!prim_vertex_count(type, primCount, &verts) || st == g_stream.end() || !st->second.glid ||
+            g_cur_decl_id == 0 || !verts) {
             route_fail("DrawPrimitive subset"); return;
         }
         auto dit = g_decl_elems.find(g_cur_decl_id);
@@ -1041,7 +1097,7 @@ extern "C" void gles_bridge_note(const char *method, CPU *c) {
         if (!prog_ok) return;
         int tex = prog ? 0 : texture_for_stage(0);
         if (!prog && !tex) { route_fail("DrawPrimitive texture"); return; }
-        draw_active_arrays(st->second.glid, primCount * 3, decl, (int)stride, tex, prog);
+        draw_active_arrays(st->second.glid, verts, decl, (int)stride, tex, prog, type);
         return;
     }
     if (strstr(method, "Clear")) {
@@ -1135,6 +1191,7 @@ extern "C" void gles_bridge_note(const char *method, CPU *c) {
         int s = (int)ARG(1);
         void *host = com_host(ARG(2));
         StreamInfo si;
+        si.host = host;
         auto it = host ? g_bufmap.find(host) : g_bufmap.end();
         if (it != g_bufmap.end()) si.glid = it->second.id;
         si.offset = ARG(3); si.stride = ARG(4);
@@ -1264,13 +1321,14 @@ extern "C" void gles_bridge_note(const char *method, CPU *c) {
 }
 
 extern "C" void gles_bridge_present(void) {
+    GlesCallLock lock;
     if (!enabled()) return;
     g_frames++;
     if (g_frames == 60 || g_frames == 300) summary();
 }
 
 extern "C" void gles_bridge_device(void *device, uint32_t w, uint32_t h, uint32_t fmt) {
-    LOG("gles bridge: device call on tid %ld", (long)syscall(__NR_gettid));
+    GlesCallLock lock;
     g_device = device;
     g_fg_have = false; g_fg_mci_bad = false; g_fg_w = 0;
     g_fg_prev.clear(); g_fg_cur.clear(); g_fg_out.clear();
@@ -1370,8 +1428,7 @@ static bool read_target_bgra_topdown(int tid, uint32_t w, uint32_t h, std::vecto
 }
 
 extern "C" int gles_bridge_prepare_frame(void *device) {
-    static int plog;
-    if (!plog) { plog = 1; LOG("gles bridge: first Present call on tid %ld", (long)syscall(__NR_gettid)); }
+    GlesCallLock lock;
     g_frame_direct = false;
     if (!enabled() || g_active != 1 || !device || !g_device) {
         reset_frame_state();
@@ -1383,7 +1440,7 @@ extern "C" int gles_bridge_prepare_frame(void *device) {
         return 0;
     }
     if (gles_backend_direct_available()) {
-        if (gles_backend_make_current() != 0) {
+        if (gles_backend_make_current_window() != 0) {
             route_fail("direct present context lost");
             reset_frame_state();
             return 0;
@@ -1405,7 +1462,9 @@ extern "C" int gles_bridge_prepare_frame(void *device) {
 }
 
 extern "C" int gles_bridge_finish_present(int mode) {
+    GlesCallLock lock;
     if (mode != 1 || !g_frame_direct) return 0;
+    if (gles_backend_make_current_window() != 0) return 0;
     bool ok = true;
     int check = checkerboard_active() ? 1 : 0;
     uint32_t ov = (uint32_t)gles_overlay_texture();
@@ -1471,6 +1530,7 @@ extern "C" int gles_bridge_finish_present(int mode) {
     }
     g_frame_direct = false;
     reset_frame_state();
+    gles_backend_release_window_current();
     if (!ok) {
         route_fail("direct present composite");
         return 0;
@@ -1483,43 +1543,54 @@ extern "C" int gles_bridge_direct_presenting(void) {
 }
 
 extern "C" void gles_bridge_created(int kind, void *host, void *data) {
+    GlesCallLock lock;
     bridge_created(kind, host, data);
 }
 extern "C" void gles_bridge_texture(void *host, uint32_t w, uint32_t h, uint32_t fmt,
-                                    uint32_t pool, uint32_t levels) {
+                                    uint32_t pool, uint32_t levels) {    GlesCallLock lock;
+
     bridge_texture(host, w, h, fmt, pool, levels);
 }
 extern "C" void gles_bridge_texture_upload(void *host, uint32_t sub, const uint8_t *data,
-                                           size_t size) {
+                                           size_t size) {    GlesCallLock lock;
+
     bridge_texture_upload(host, sub, data, size);
 }
 extern "C" void gles_bridge_buffer(void *host, uint32_t size, int index) {
+    GlesCallLock lock;
     bridge_buffer(host, size, index);
 }
 extern "C" void gles_bridge_buffer_upload(void *host, const uint8_t *data, size_t size) {
+    GlesCallLock lock;
     bridge_buffer_upload(host, data, size);
 }
 extern "C" void gles_bridge_texture_lock(void *host, uint32_t sub, int32_t x, int32_t y,
-                                         uint32_t w, uint32_t h, uint32_t pitch) {
+                                         uint32_t w, uint32_t h, uint32_t pitch) {    GlesCallLock lock;
+
     if (!enabled() || !host) return;
     g_lockinfo[{host, sub}] = LockInfo{x, y, w, h, pitch, true};
 }
 
 extern "C" void gles_bridge_surface_created(void *host, uint32_t w, uint32_t h, uint32_t fmt, int kind) {
+    GlesCallLock lock;
     bridge_surface_created(host, w, h, fmt, kind);
 }
 extern "C" void gles_bridge_cube_texture(void *host, uint32_t edge, uint32_t fmt) {
+    GlesCallLock lock;
     bridge_cube_texture(host, edge, fmt);
 }
 extern "C" void gles_bridge_volume_texture(void *host, uint32_t w, uint32_t h, uint32_t depth, uint32_t fmt) {
+    GlesCallLock lock;
     bridge_volume_texture(host, w, h, depth, fmt);
 }
 extern "C" void gles_bridge_surface_owner(void *surf, void *tex, uint32_t sub) {
+    GlesCallLock lock;
     if (!enabled() || !surf || !tex) return;
     g_surf_owner[surf] = SurfOwner{tex, sub};
 }
 extern "C" void gles_bridge_surface_lock(void *surf, int32_t x, int32_t y, uint32_t w, uint32_t h,
-                                         uint32_t pitch) {
+                                         uint32_t pitch) {    GlesCallLock lock;
+
     if (!enabled() || !surf) return;
     g_lockinfo[{surf, 0}] = LockInfo{x, y, w, h, pitch, true, 0, 0};
     if (!g_surf_tex.count(surf) && !g_surf_owner.count(surf)) {
@@ -1533,12 +1604,14 @@ extern "C" void gles_bridge_surface_lock(void *surf, int32_t x, int32_t y, uint3
 }
 extern "C" void gles_bridge_volume_lock(void *host, uint32_t sub, int32_t x, int32_t y, int32_t z,
                                         uint32_t w, uint32_t h, uint32_t depth,
-                                        uint32_t row_pitch, uint32_t slice_pitch) {
+                                        uint32_t row_pitch, uint32_t slice_pitch) {    GlesCallLock lock;
+
     if (!enabled() || !host) return;
     g_lockinfo[{host, sub}] = LockInfo{x, y, w, h, row_pitch, true, slice_pitch, depth, z};
 }
 
 extern "C" void gles_bridge_buffer_readback(void *host, const uint8_t *data, size_t size) {
+    GlesCallLock lock;
     if (!enabled() || !host) return;
     if (!active_ready()) return;
     if (!data || !size) { route_fail("buffer readback missing"); return; }

@@ -274,10 +274,11 @@ all mip levels and extra DXT2/DXT4 and A8B8G8R8/G16R16 formats. The shader
 translator emits complete GLSL ES 3.00 programs with semantic interfaces,
 constants, structured control flow, relative addressing, predicates and wider
 ALU/TEX coverage; the SKSE interpreter also covers wider x86/SSE and string
-instructions plus a minimal messaging interface. Direct presentation and the
-full game stream still need validation on a real device before GLES can replace
-DXVK as the default renderer; unsupported guest operations trigger the
-automatic DXVK fallback instead of drawing a wrong frame.
+instructions plus a minimal messaging interface. Direct presentation, the
+touch overlay, checkerboard reconstruction, frame generation and the automatic
+DXVK fallback were validated on a Retroid Pocket G2 (Android 15, Adreno);
+OpenGL ES 3 remains opt-in in Advanced, and unsupported guest operations
+trigger the automatic DXVK fallback instead of drawing a wrong frame.
 
 ### Game files
 

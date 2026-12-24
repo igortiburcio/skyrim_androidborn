@@ -378,12 +378,14 @@ void B_IDirect3DDevice9_SetRenderTarget(CPU *c) {
         if (s && (s == g_from_rt || s == g_from_bb || s == g_rt)) { bind_rt(d); RET(0, 3); }
         g_on_rt = false;  // the menu draws into a target of its own (filters)
     }
+    if (!in_pass() && gles_bridge_enabled()) gles_bridge_note("IDirect3DDevice9::SetRenderTarget", c);
     RET((uint32_t)d->SetRenderTarget(ARG(1), s), 3);
 }
 void B_IDirect3DDevice9_SetDepthStencilSurface(CPU *c) {
     auto *d = (IDirect3DDevice9 *)com_host(ARG(0));
     auto *s = (IDirect3DSurface9 *)com_host(ARG(1));
     if (in_pass() && s && s == g_from_ds) s = g_ds;
+    if (!in_pass() && gles_bridge_enabled()) gles_bridge_note("IDirect3DDevice9::SetDepthStencilSurface", c);
     RET((uint32_t)d->SetDepthStencilSurface(s), 2);
 }
 void B_IDirect3DDevice9_Clear(CPU *c) {

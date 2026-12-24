@@ -19,7 +19,7 @@ TEST(translates_vertex_mov_and_end) {
     std::string glsl;
     CHECK(gles_shader::translate(tok, sizeof tok / sizeof tok[0], false, &glsl));
     CHECK(strstr(glsl.c_str(), "#version 300 es") != nullptr);
-    CHECK(strstr(glsl.c_str(), "uniform vec4 c[256]") != nullptr);
+    CHECK(strstr(glsl.c_str(), "uniform vec4 c[1]") != nullptr);
     CHECK(strstr(glsl.c_str(), "r[0] = c[0];") != nullptr);
 }
 

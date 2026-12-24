@@ -10,6 +10,7 @@ extern "C" {
 
 /* Returns 1 if direct GLES presentation is showing this frame. */
 int gles_overlay_begin(uint32_t fb_width, uint32_t fb_height);
+int gles_overlay_active(void);
 void gles_overlay_register_texture(void *key, const void *pixels, uint32_t width,
                                    uint32_t height, uint32_t pitch);
 void gles_overlay_set_texture(void *key);

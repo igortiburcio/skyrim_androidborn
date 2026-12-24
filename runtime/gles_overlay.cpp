@@ -1,7 +1,9 @@
 // Direct GLES 3 touch-overlay renderer. It draws the same XYZRHW vertices the
 // D3D9 host path draws (pixel coordinates, ARGB diffuse, one RGBA texture) into
-// the EGL window's default framebuffer after the game frame was blitted there.
+// an off-screen GLES FBO texture that the presentation pass composites over
+// the game frame. FBO/VAO state is per EGL context; GL objects are shared.
 #include "gles_overlay.h"
+#include "gles_render.h"
 #include <map>
 #include <vector>
 #include <cstring>
@@ -9,11 +11,11 @@
 
 extern "C" int gles_backend_make_current(void);
 extern "C" int gles_backend_direct_available(void);
-extern "C" int gles_backend_window_size(uint32_t *w, uint32_t *h);
 extern "C" int gles_bridge_direct_presenting(void);
 
 #ifdef __ANDROID__
 #include <GLES3/gl3.h>
+#include <EGL/egl.h>
 
 namespace {
 const char *kVS =
@@ -35,11 +37,19 @@ const char *kFS =
     "out vec4 oColor;\n"
     "void main() { vec4 c = texture(uTex, vUV) * vColor; oColor = vec4(c.rgb * c.a, c.a); }\n";
 
+struct OverlayCtx {
+    GLuint vao = 0;
+    GLuint fbo = 0;
+    uint32_t fbo_w = 0, fbo_h = 0, fbo_gen = 0;
+};
+
 std::map<void *, GLuint> g_tex;
-GLuint g_prog, g_vao, g_vbo, g_white, g_cur_tex;
-GLuint g_fbo, g_fb_tex;
-uint32_t g_fb_w, g_fb_h, g_tex_w, g_tex_h;
-bool g_active, g_frame_drawn;
+std::map<uintptr_t, OverlayCtx> g_ctxs;
+GLuint g_prog, g_vbo, g_white, g_fb_tex;
+uint32_t g_fb_w, g_fb_h, g_tex_w, g_tex_h, g_fb_gen;
+thread_local uint32_t g_cur_tex;
+thread_local bool g_active;
+bool g_frame_drawn;
 
 GLuint compile_shader(GLenum type, const char *src) {
     GLuint s = glCreateShader(type);
@@ -52,32 +62,23 @@ GLuint compile_shader(GLenum type, const char *src) {
 }
 
 bool ensure_program() {
-    if (g_prog) return true;
-    GLuint vs = compile_shader(GL_VERTEX_SHADER, kVS);
-    GLuint fs = compile_shader(GL_FRAGMENT_SHADER, kFS);
-    if (!vs || !fs) { if (vs) glDeleteShader(vs); if (fs) glDeleteShader(fs); return false; }
-    g_prog = glCreateProgram();
-    glAttachShader(g_prog, vs);
-    glAttachShader(g_prog, fs);
-    glLinkProgram(g_prog);
-    GLint ok = 0;
-    glGetProgramiv(g_prog, GL_LINK_STATUS, &ok);
-    glDeleteShader(vs);
-    glDeleteShader(fs);
-    if (!ok) { glDeleteProgram(g_prog); g_prog = 0; return false; }
-    glGenVertexArrays(1, &g_vao);
-    glGenBuffers(1, &g_vbo);
-    glBindVertexArray(g_vao);
-    glBindBuffer(GL_ARRAY_BUFFER, g_vbo);
-    glEnableVertexAttribArray(0);
-    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 32, (const void *)0);
-    glEnableVertexAttribArray(1);
-    glVertexAttribPointer(1, 4, GL_FLOAT, GL_FALSE, 32, (const void *)8);
-    glEnableVertexAttribArray(2);
-    glVertexAttribPointer(2, 2, GL_FLOAT, GL_FALSE, 32, (const void *)24);
-    glBindVertexArray(0);
-    glBindBuffer(GL_ARRAY_BUFFER, 0);
-    return true;
+    if (!g_prog) {
+        GLuint vs = compile_shader(GL_VERTEX_SHADER, kVS);
+        GLuint fs = compile_shader(GL_FRAGMENT_SHADER, kFS);
+        if (!vs || !fs) { if (vs) glDeleteShader(vs); if (fs) glDeleteShader(fs); return false; }
+        GLuint p = glCreateProgram();
+        glAttachShader(p, vs);
+        glAttachShader(p, fs);
+        glLinkProgram(p);
+        GLint ok = 0;
+        glGetProgramiv(p, GL_LINK_STATUS, &ok);
+        glDeleteShader(vs);
+        glDeleteShader(fs);
+        if (!ok) { glDeleteProgram(p); return false; }
+        g_prog = p;
+    }
+    if (!g_vbo) glGenBuffers(1, &g_vbo);
+    return g_vbo != 0;
 }
 
 bool ensure_white() {
@@ -92,19 +93,73 @@ bool ensure_white() {
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
     return true;
 }
+
+OverlayCtx &overlay_ctx() {
+    uintptr_t k = (uintptr_t)eglGetCurrentContext();
+    OverlayCtx &c = g_ctxs[k];
+    if (!c.vao) {
+        glGenVertexArrays(1, &c.vao);
+        glBindVertexArray(c.vao);
+        glBindBuffer(GL_ARRAY_BUFFER, g_vbo);
+        glEnableVertexAttribArray(0);
+        glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 32, (const void *)0);
+        glEnableVertexAttribArray(1);
+        glVertexAttribPointer(1, 4, GL_FLOAT, GL_FALSE, 32, (const void *)8);
+        glEnableVertexAttribArray(2);
+        glVertexAttribPointer(2, 2, GL_FLOAT, GL_FALSE, 32, (const void *)24);
+        glBindVertexArray(0);
+        glBindBuffer(GL_ARRAY_BUFFER, 0);
+    }
+    return c;
+}
+
+bool ensure_fbo(OverlayCtx &c) {
+    if (c.fbo && (c.fbo_w != g_fb_w || c.fbo_h != g_fb_h || c.fbo_gen != g_fb_gen)) {
+        glDeleteFramebuffers(1, &c.fbo);
+        c.fbo = 0;
+    }
+    if (c.fbo) {
+        glBindFramebuffer(GL_FRAMEBUFFER, c.fbo);
+        return true;
+    }
+    glGenFramebuffers(1, &c.fbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, c.fbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, g_fb_tex, 0);
+    if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        glDeleteFramebuffers(1, &c.fbo);
+        c.fbo = 0;
+        return false;
+    }
+    c.fbo_w = g_fb_w; c.fbo_h = g_fb_h; c.fbo_gen = g_fb_gen;
+    return true;
+}
 } // namespace
 #endif
 
+struct GlesOverlayLock {
+    GlesOverlayLock() { gles_render_lock(); }
+    ~GlesOverlayLock() { gles_render_unlock(); }
+};
+
+extern "C" int gles_overlay_active(void) {
+#ifdef __ANDROID__
+    return g_active ? 1 : 0;
+#else
+    return 0;
+#endif
+}
+
 extern "C" int gles_overlay_begin(uint32_t fb_width, uint32_t fb_height) {
+    GlesOverlayLock lock;
 #ifdef __ANDROID__
     if (!gles_bridge_direct_presenting() || !gles_backend_direct_available()) return 0;
     if (gles_backend_make_current() != 0) return 0;
     if (!ensure_program() || !ensure_white()) return 0;
     g_fb_w = fb_width ? fb_width : 1;
     g_fb_h = fb_height ? fb_height : 1;
-    if (!g_fbo || g_tex_w != g_fb_w || g_tex_h != g_fb_h) {
-        if (g_fbo) { glDeleteFramebuffers(1, &g_fbo); g_fbo = 0; }
-        if (g_fb_tex) { glDeleteTextures(1, &g_fb_tex); g_fb_tex = 0; }
+    if (!g_fb_tex || g_tex_w != g_fb_w || g_tex_h != g_fb_h) {
+        if (g_fb_tex) glDeleteTextures(1, &g_fb_tex);
         glGenTextures(1, &g_fb_tex);
         glBindTexture(GL_TEXTURE_2D, g_fb_tex);
         glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, (GLsizei)g_fb_w, (GLsizei)g_fb_h,
@@ -113,27 +168,19 @@ extern "C" int gles_overlay_begin(uint32_t fb_width, uint32_t fb_height) {
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-        glGenFramebuffers(1, &g_fbo);
-        glBindFramebuffer(GL_FRAMEBUFFER, g_fbo);
-        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, g_fb_tex, 0);
-        if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
-            glBindFramebuffer(GL_FRAMEBUFFER, 0);
-            glDeleteFramebuffers(1, &g_fbo); g_fbo = 0;
-            glDeleteTextures(1, &g_fb_tex); g_fb_tex = 0;
-            return 0;
-        }
-        glBindFramebuffer(GL_FRAMEBUFFER, 0);
         g_tex_w = g_fb_w; g_tex_h = g_fb_h;
+        g_fb_gen++;
     }
-    glBindFramebuffer(GL_FRAMEBUFFER, g_fbo);
+    OverlayCtx &c = overlay_ctx();
+    if (!ensure_fbo(c)) return 0;
     glViewport(0, 0, (GLsizei)g_fb_w, (GLsizei)g_fb_h);
+    glDisable(GL_SCISSOR_TEST);
     glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
     glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
     glClear(GL_COLOR_BUFFER_BIT);
     glDisable(GL_DEPTH_TEST);
     glDisable(GL_STENCIL_TEST);
     glDisable(GL_CULL_FACE);
-    glDisable(GL_SCISSOR_TEST);
     glEnable(GL_BLEND);
     glBlendFuncSeparate(GL_ONE, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
     glUseProgram(g_prog);
@@ -154,6 +201,7 @@ extern "C" int gles_overlay_begin(uint32_t fb_width, uint32_t fb_height) {
 extern "C" void gles_overlay_register_texture(void *key, const void *pixels,
                                               uint32_t width, uint32_t height,
                                               uint32_t pitch) {
+    GlesOverlayLock lock;
 #ifdef __ANDROID__
     if (!key || !pixels || !width || !height) return;
     if (!gles_backend_direct_available()) return;
@@ -195,6 +243,7 @@ extern "C" void gles_overlay_register_texture(void *key, const void *pixels,
 }
 
 extern "C" void gles_overlay_set_texture(void *key) {
+    GlesOverlayLock lock;
 #ifdef __ANDROID__
     if (!g_active) return;
     auto it = key ? g_tex.find(key) : g_tex.end();
@@ -205,6 +254,7 @@ extern "C" void gles_overlay_set_texture(void *key) {
 }
 
 extern "C" void gles_overlay_draw_xyzrhw(const void *verts, uint32_t vertex_count, size_t stride) {
+    GlesOverlayLock lock;
 #ifdef __ANDROID__
     if (!g_active || !verts || !vertex_count || !g_prog) return;
     if (!stride) stride = 28;
@@ -227,17 +277,25 @@ extern "C" void gles_overlay_draw_xyzrhw(const void *verts, uint32_t vertex_coun
         o[5] = ((color >> 24) & 0xFF) / 255.0f;
         o[6] = u; o[7] = vv;
     }
+    OverlayCtx &c = overlay_ctx();
+    if (!ensure_fbo(c)) return;
+    glViewport(0, 0, (GLsizei)g_fb_w, (GLsizei)g_fb_h);
     glUseProgram(g_prog);
-    glBindVertexArray(g_vao);
+    GLint sloc = glGetUniformLocation(g_prog, "uScreen");
+    if (sloc >= 0) glUniform2f(sloc, (float)g_fb_w, (float)g_fb_h);
+    GLint tloc = glGetUniformLocation(g_prog, "uTex");
+    if (tloc >= 0) glUniform1i(tloc, 0);
+    glBindVertexArray(c.vao);
     glBindBuffer(GL_ARRAY_BUFFER, g_vbo);
     glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)(buf.size() * sizeof(float)),
                  buf.data(), GL_STREAM_DRAW);
-    glEnable(GL_BLEND);
-    glBlendFuncSeparate(GL_ONE, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
     glDisable(GL_DEPTH_TEST);
+    glDisable(GL_STENCIL_TEST);
     glDisable(GL_CULL_FACE);
     glDisable(GL_SCISSOR_TEST);
     glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    glEnable(GL_BLEND);
+    glBlendFuncSeparate(GL_ONE, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, g_cur_tex ? g_cur_tex : g_white);
     glDrawArrays(GL_TRIANGLES, 0, (GLsizei)vertex_count);
@@ -249,8 +307,9 @@ extern "C" void gles_overlay_draw_xyzrhw(const void *verts, uint32_t vertex_coun
 }
 
 extern "C" void gles_overlay_end(void) {
+    GlesOverlayLock lock;
 #ifdef __ANDROID__
-    if (g_active) glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
     glBindVertexArray(0);
     g_active = false;
 #else
@@ -258,9 +317,11 @@ extern "C" void gles_overlay_end(void) {
 }
 
 extern "C" void gles_overlay_reset_frame(void) {
+    GlesOverlayLock lock;
     g_frame_drawn = false;
 }
 
 extern "C" unsigned int gles_overlay_texture(void) {
+    GlesOverlayLock lock;
     return g_frame_drawn ? (unsigned int)g_fb_tex : 0u;
 }
