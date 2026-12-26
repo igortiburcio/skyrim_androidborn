@@ -36,3 +36,8 @@ desktop/build/
 
 # DXVK log from desktop test runs
 /lb_*.log
+
+# Java/Gradle build outputs
+/android/app/bin/
+/steam/bin/
+/steam/.gradle/
