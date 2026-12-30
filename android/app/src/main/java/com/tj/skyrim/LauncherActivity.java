@@ -713,7 +713,7 @@ public class LauncherActivity extends Activity
 
     private void checkForUpdates(boolean force) {
         lastUpdateCheck = System.currentTimeMillis();
-        if (BuildConfig.DUAL) return;
+        if (BuildConfig.DUAL || BuildConfig.COMPANION) return;
         UpdateChecker.check(this, force, release -> {
             if (release == null || isFinishing() || isDestroyed()) return;
             pendingUpdate = release;

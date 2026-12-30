@@ -18,8 +18,7 @@ public final class GameLauncher {
     private GameLauncher() {}
 
     public static void start(Activity from, LaunchPlan plan) throws Exception {
-        Intent intent = new Intent();
-        intent.setClassName("com.tj.skyrim", "com.tj.skyrim.SkyrimActivity");
+        Intent intent = new Intent(from, com.tj.skyrim.SkyrimActivity.class);
         intent.putExtra("game", plan.folder);
         intent.putExtra("ui_fps", plan.choices.showFps ? (plan.choices.fpsFull ? 2 : 1) : 0);
         intent.putExtra("ui_touch", plan.choices.touchControls ? 1 : 0);

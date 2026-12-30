@@ -4,6 +4,8 @@ import android.app.ActivityManager;
 import android.app.ApplicationExitInfo;
 import android.app.Presentation;
 import android.content.Context;
+import android.content.pm.PackageInfo;
+import android.content.pm.PackageManager;
 import android.graphics.Color;
 import android.hardware.display.DisplayManager;
 import android.os.Build;
@@ -30,6 +32,62 @@ public class SkyrimActivity extends SDLActivity {
     @Override
     protected String[] getLibraries() {
         return new String[] { "SDL2", "dxvk_d3d9", "main" };
+    }
+
+    private String installedMain;
+
+    // Only load the matching project release, never a library from shared storage.
+    private String findInstalledMain() {
+        PackageManager pm = getPackageManager();
+        String pkg = "com.tj.skyrim";
+        try {
+            PackageInfo info = pm.getPackageInfo(pkg, 0);
+            if (info.getLongVersionCode() != 1202)
+                throw new IllegalStateException("Mantenha o Skyrim Androidborn 1.2.2 instalado.");
+            String hex = "D87478203978A6D9E8F61DDFE5F29CFA2D3068A1F13E000A636315723077EE53";
+            byte[] cert = new byte[hex.length() / 2];
+            for (int i = 0; i < cert.length; i++)
+                cert[i] = (byte) Integer.parseInt(hex.substring(i * 2, i * 2 + 2), 16);
+            if (!pm.hasSigningCertificate(pkg, cert, PackageManager.CERT_INPUT_SHA256))
+                throw new SecurityException("Assinatura do Skyrim Androidborn não reconhecida.");
+            File main = new File(info.applicationInfo.nativeLibraryDir, "libmain.so");
+            if (!main.isFile()) throw new IllegalStateException("Motor do Androidborn indisponível.");
+            return main.getAbsolutePath();
+        } catch (PackageManager.NameNotFoundException e) {
+            throw new IllegalStateException("Instale o Skyrim Androidborn 1.2.2 neste perfil.", e);
+        }
+    }
+
+    @Override
+    public void loadLibraries() {
+        if (!BuildConfig.COMPANION) {
+            super.loadLibraries();
+            return;
+        }
+        try {
+            // The installed engine predates the fix in platform_init.
+            Os.setenv("SDL_ACCELEROMETER_AS_JOYSTICK", "0", true);
+            if (BuildConfig.PERSONAL) {
+                super.loadLibraries();
+                EarlyLog.log("Bundled engine loaded with accelerometer joystick disabled");
+                return;
+            }
+            installedMain = findInstalledMain();
+            System.loadLibrary("SDL2");
+            System.loadLibrary("dxvk_d3d9");
+            System.load(installedMain);
+            EarlyLog.log("Androidborn 1.2.2 loaded with accelerometer joystick disabled");
+        } catch (android.system.ErrnoException e) {
+            throw new IllegalStateException("Falha ao desativar o acelerômetro.", e);
+        } catch (RuntimeException | UnsatisfiedLinkError e) {
+            EarlyLog.log("Androidborn engine load failed: " + e);
+            throw e;
+        }
+    }
+
+    @Override
+    protected String getMainSharedObject() {
+        return installedMain != null ? installedMain : super.getMainSharedObject();
     }
 
     /* argv[1] = game folder, argv[2] = save folder, from the launcher. */

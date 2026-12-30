@@ -1,0 +1,111 @@
+name: Android
+
+on:
+  push:
+    paths:
+      - 'runtime/**'
+      - 'android/**'
+      - 'tests/native/**'
+      - '.github/workflows/android.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  ANDROIDBORN_NDK: 29.0.14206865
+
+jobs:
+  input:
+    name: Test controls and compile Android ARM64 input
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Run controller and touch tests
+        run: |
+          cc -std=gnu11 -DGAME_SKYRIM -Iruntime tests/native/test_input.c -lm -o "$RUNNER_TEMP/test_input"
+          "$RUNNER_TEMP/test_input"
+          c++ -std=c++17 -Iruntime tests/native/test_touch.cpp -o "$RUNNER_TEMP/test_touch"
+          "$RUNNER_TEMP/test_touch"
+      - name: Compile input code for Android API 28
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$ANDROIDBORN_NDK"
+          compiler="$ANDROID_HOME/ndk/$ANDROIDBORN_NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android28-clang"
+          "$compiler" -std=gnu11 -O2 -fPIC -DGAME_SKYRIM -Iandroid/app/jni/sdlinc -c runtime/platform_sdl.c runtime/input.c
+
+  companion:
+    name: Build controls APK for installed Androidborn 1.2.2
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Assemble side-by-side launcher
+        working-directory: android
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-34" "build-tools;34.0.0" "cmake;3.22.1" "ndk;$ANDROIDBORN_NDK"
+          bash gradlew --no-daemon --max-workers=2 -Pcompanion=true -PndkVersion="$ANDROIDBORN_NDK" :app:assembleDebug
+          cp app/build/outputs/apk/debug/app-debug.apk Skyrim-Controle.apk
+          "$ANDROID_HOME/build-tools/34.0.0/apksigner" verify Skyrim-Controle.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Skyrim-Controle
+          path: android/Skyrim-Controle.apk
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Build shell for local packaging
+        working-directory: android
+        run: |
+          bash gradlew --no-daemon --max-workers=2 -Pcompanion=true -Ppersonal=true -PndkVersion="$ANDROIDBORN_NDK" :app:assembleDebug
+          cp app/build/outputs/apk/debug/app-debug.apk personal-shell.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: personal-shell
+          path: android/personal-shell.zip
+          if-no-files-found: error
+          retention-days: 1
+
+  apk:
+    name: Build debug APK
+    needs: input
+    # gen/ is intentionally excluded from Git. Only build with a verified
+    # tar.gz containing gen/ supplied by the project owner.
+    if: github.ref == 'refs/heads/main' && vars.GEN_SHA256 != ''
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Restore generated sources
+        env:
+          GEN_URL: ${{ secrets.GEN_URL }}
+          GEN_SHA256: ${{ vars.GEN_SHA256 }}
+        run: |
+          : "${GEN_URL:?Set GEN_URL to the private HTTPS archive URL}"
+          [[ "$GEN_SHA256" =~ ^[[:xdigit:]]{64}$ ]]
+          archive="$RUNNER_TEMP/gen.tar.gz"
+          curl --fail --silent --show-error --location --proto '=https' "$GEN_URL" -o "$archive"
+          echo "$GEN_SHA256  $archive" | sha256sum --check
+          tar -xzf "$archive" gen/
+          for image in exe d3dx9 bink x3da; do test -s "gen/image_$image.c"; done
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Assemble debug APK
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-34" "build-tools;34.0.0" "cmake;3.22.1" "ndk;$ANDROIDBORN_NDK"
+          tools/build_custom.sh Skyrim-Androidborn-debug.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Skyrim-Androidborn-debug
+          path: Skyrim-Androidborn-debug.apk
+          if-no-files-found: error
+          retention-days: 3

@@ -5,6 +5,14 @@ apply plugin: 'com.android.application'
 // the native code is the same, so both builds share the CMake outputs.
 def dual = project.hasProperty('dual') && project.property('dual') == 'true'
 
+// Side-by-side launcher for phones with the signed 1.2.2 engine installed.
+def companion = project.findProperty('companion') == 'true'
+// Build the standalone shell without a generated engine. The signed engine
+// is packaged locally after CI so it never enters Git or the CI artifacts.
+def personal = project.findProperty('personal') == 'true'
+if (personal && !companion) throw new GradleException('Use -Ppersonal=true with -Pcompanion=true')
+if (dual && companion) throw new GradleException('Choose either dual or companion')
+
 // Release signing key, kept outside the repository (see README "Signing").
 // android/keystore.properties is a local symlink to the real file; without it
 // the release build produces an unsigned APK and tools/build_release.sh stops.
@@ -20,8 +28,10 @@ android {
     compileSdkVersion 34
     ndkVersion project.hasProperty('ndkVersion') ? project.property('ndkVersion') : null
     defaultConfig {
-        applicationId dual ? "com.tj.skyrim.dual" : "com.tj.skyrim"
-        resValue "string", "app_name", dual ? "Skyrim Androidborn Dual" : "Skyrim Androidborn"
+        applicationId personal ? "com.tj.skyrim.personal" : companion ? "com.tj.skyrim.controls" : dual ? "com.tj.skyrim.dual" : "com.tj.skyrim"
+        buildConfigField "boolean", "PERSONAL", personal.toString()
+        buildConfigField "boolean", "COMPANION", companion.toString()
+        resValue "string", "app_name", personal ? "Skyrim Solo" : companion ? "Skyrim Controle" : dual ? "Skyrim Androidborn Dual" : "Skyrim Androidborn"
         buildConfigField "boolean", "DUAL", dual ? "true" : "false"
         minSdkVersion 28
         targetSdkVersion 29  // legacy storage: plain file access with the normal storage prompt
@@ -30,6 +40,7 @@ android {
         externalNativeBuild {
             cmake {
                 arguments "-DANDROID_STL=c++_shared", "-DANDROID_PLATFORM=android-28"
+                arguments "-DANDROIDBORN_COMPANION=" + (companion ? "ON" : "OFF")
                 abiFilters 'arm64-v8a'
             }
         }
