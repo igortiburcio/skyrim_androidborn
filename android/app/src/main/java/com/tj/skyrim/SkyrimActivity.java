@@ -67,6 +67,11 @@ public class SkyrimActivity extends SDLActivity {
         try {
             // The installed engine predates the fix in platform_init.
             Os.setenv("SDL_ACCELEROMETER_AS_JOYSTICK", "0", true);
+            if (BuildConfig.PERSONAL) {
+                super.loadLibraries();
+                EarlyLog.log("Bundled engine loaded with accelerometer joystick disabled");
+                return;
+            }
             installedMain = findInstalledMain();
             System.loadLibrary("SDL2");
             System.loadLibrary("dxvk_d3d9");
@@ -82,7 +87,7 @@ public class SkyrimActivity extends SDLActivity {
 
     @Override
     protected String getMainSharedObject() {
-        return BuildConfig.COMPANION ? installedMain : super.getMainSharedObject();
+        return installedMain != null ? installedMain : super.getMainSharedObject();
     }
 
     /* argv[1] = game folder, argv[2] = save folder, from the launcher. */
